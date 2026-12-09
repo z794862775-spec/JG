@@ -83,4 +83,62 @@ export interface ChatSession {
   updatedAt: number;
 }
 
+// ===== 小白X（LittleWhiteBox）插件数据结构 =====
+
+export interface MemoryItem {
+  id: string;
+  summary: string;
+  createdAt: number;
+  messageCount: number;
+}
+
+export interface QuestItem {
+  id: string;
+  title: string;
+  status: 'active' | 'done';
+  note?: string;
+}
+
+export interface OsMessage {
+  id: string;
+  sender: string;
+  content: string;
+  timeLabel: string;
+}
+
+export interface RoleplayState {
+  location: string;
+  currencyName: string;
+  currencyAmount: number;
+  stats: Record<string, string | number>;
+  inventory: string[];
+  quests: QuestItem[];
+  osMessages: OsMessage[];
+}
+
+export interface SaveSlot {
+  id: string;
+  name: string;
+  savedAt: number;
+  messages: ChatMessage[];
+  state: RoleplayState;
+  memories: MemoryItem[];
+}
+
+export interface LittleWhiteBoxData {
+  // 按 characterId 分角色隔离存储
+  memoriesByChar: Record<string, MemoryItem[]>;
+  stateByChar: Record<string, RoleplayState>;
+  savesByChar: Record<string, SaveSlot[]>;
+}
+
+export interface LittleWhiteBoxConfig {
+  enabled: boolean;
+  utilityModel: string; // 独立后勤模型（默认 gpt-4.1-mini）
+  autoSummarizeEvery: number; // 每隔多少轮自动总结（0 表示仅手动）
+  injectStateProtocol: boolean; // 是否要求 AI 在回复末尾附带 <lwb_state> 状态更新
+  ttsEnabled: boolean; // 是否在消息操作栏显示一键朗读按钮
+  ttsRate: number;
+}
+
 export type MainTab = 'chat' | 'characters' | 'plugins' | 'settings';

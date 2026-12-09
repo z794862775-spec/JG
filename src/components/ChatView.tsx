@@ -8,11 +8,15 @@ import {
   PlusCircle,
   RefreshCw,
   Send,
+  Sparkles,
   Square,
   Trash2,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import type { ApiConfig, CharacterCard, ChatMessage, RegexRule } from '../types';
 import { applyRegexRules, getActiveMessageText, replaceMacros } from '../utils/promptBuilder';
+import { speakText, stopSpeaking, stripLwbStateTags } from '../utils/littleWhiteBox';
 
 interface ChatViewProps {
   character: CharacterCard;
@@ -30,6 +34,10 @@ interface ChatViewProps {
   onDeleteMessage: (messageId: string) => void;
   onNewChat: () => void;
   onOpenSettings: () => void;
+  onOpenLittleWhiteBox: () => void;
+  lwbBadgeText?: string;
+  ttsEnabled?: boolean;
+  ttsRate?: number;
 }
 
 marked.setOptions({ breaks: true, gfm: true });
@@ -40,7 +48,8 @@ function renderMessageHtml(
   userName: string,
   regexRules: RegexRule[]
 ): string {
-  const withMacros = replaceMacros(rawText, charName, userName);
+  const withoutState = stripLwbStateTags(rawText);
+  const withMacros = replaceMacros(withoutState, charName, userName);
   const withRegex = applyRegexRules(withMacros, regexRules, 'display');
   const html = marked.parse(withRegex) as string;
   return DOMPurify.sanitize(html, {
@@ -65,8 +74,13 @@ export default function ChatView({
   onDeleteMessage,
   onNewChat,
   onOpenSettings,
+  onOpenLittleWhiteBox,
+  lwbBadgeText,
+  ttsEnabled = true,
+  ttsRate = 1.0,
 }: ChatViewProps) {
   const [input, setInput] = useState('');
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [editingMsg, setEditingMsg] = useState<{ id: string; text: string } | null>(null);
   const listEndRef = useRef<HTMLDivElement>(null);
 
@@ -101,7 +115,20 @@ export default function ChatView({
             </div>
           </div>
         </div>
-        <div style={{ display: 'flex', gap: 6 }}>
+        <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+          <button
+            className="btn"
+            style={{
+              padding: '6px 9px',
+              fontSize: 12,
+              borderColor: 'var(--border-accent)',
+              color: 'var(--accent-gold-strong)',
+            }}
+            title="打开小白X（记忆/状态/OS/存档）"
+            onClick={onOpenLittleWhiteBox}
+          >
+            <Sparkles size={14} /> 小白X{lwbBadgeText ? ` · ${lwbBadgeText}` : ''}
+          </button>
           <button
             className="icon-btn"
             title="重开新对话"
@@ -193,6 +220,27 @@ export default function ChatView({
                   </div>
 
                   <div className="action-group">
+                    {!isUser && ttsEnabled && (
+                      <button
+                        className="mini-btn"
+                        aria-label="语音朗读"
+                        onClick={() => {
+                          if (speakingMsgId === msg.id) {
+                            stopSpeaking();
+                            setSpeakingMsgId(null);
+                          } else {
+                            const ok = speakText(
+                              replaceMacros(activeText, character.name, userName),
+                              ttsRate
+                            );
+                            if (ok) setSpeakingMsgId(msg.id);
+                          }
+                        }}
+                      >
+                        {speakingMsgId === msg.id ? <VolumeX size={13} /> : <Volume2 size={13} />}
+                        {speakingMsgId === msg.id ? '停止' : '朗读'}
+                      </button>
+                    )}
                     {isLastAssistant && idx > 0 && (
                       <button
                         className="mini-btn"

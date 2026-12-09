@@ -5,9 +5,14 @@ import type {
   CharacterCard,
   ChatMessage,
   ChatSession,
+  LittleWhiteBoxConfig,
+  LittleWhiteBoxData,
   MainTab,
+  MemoryItem,
   PresetConfig,
   RegexRule,
+  RoleplayState,
+  SaveSlot,
   WorldBook,
 } from './types';
 import {
@@ -15,14 +20,24 @@ import {
   DEFAULT_PRESETS,
   DEFAULT_REGEX_RULES,
   DEFAULT_WORLD_BOOKS,
+  NY_PRESET,
 } from './data/defaultData';
 import { DEFAULT_API_CONFIG, streamChatCompletion } from './utils/apiClient';
+import {
+  DEFAULT_LWB_CONFIG,
+  EMPTY_LWB_DATA,
+  extractAndMergeState,
+  generatePlotSummary,
+  getCharMemories,
+  getCharState,
+} from './utils/littleWhiteBox';
 import { buildChatMessages } from './utils/promptBuilder';
 import { createId, dbGet, dbSet } from './utils/storage';
 import ChatView from './components/ChatView';
 import CharactersView from './components/CharactersView';
 import PluginsView from './components/PluginsView';
 import SettingsView from './components/SettingsView';
+import LittleWhiteBoxDrawer from './components/LittleWhiteBoxDrawer';
 
 function createInitialSession(char: CharacterCard): ChatSession {
   return {
@@ -54,6 +69,10 @@ export default function App() {
   const [presets, setPresets] = useState<PresetConfig[]>(DEFAULT_PRESETS);
   const [activePresetId, setActivePresetId] = useState<string>(DEFAULT_PRESETS[0].id);
   const [regexRules, setRegexRules] = useState<RegexRule[]>(DEFAULT_REGEX_RULES);
+  const [lwbConfig, setLwbConfig] = useState<LittleWhiteBoxConfig>(DEFAULT_LWB_CONFIG);
+  const [lwbData, setLwbData] = useState<LittleWhiteBoxData>(EMPTY_LWB_DATA);
+  const [lwbOpen, setLwbOpen] = useState(false);
+  const [summarizing, setSummarizing] = useState(false);
 
   const [isGenerating, setIsGenerating] = useState(false);
   const [errorText, setErrorText] = useState('');
@@ -71,6 +90,8 @@ export default function App() {
         savedPresets,
         savedActivePresetId,
         savedRegex,
+        savedLwbConfig,
+        savedLwbData,
       ] = await Promise.all([
         dbGet<ApiConfig>('apiConfig', DEFAULT_API_CONFIG),
         dbGet<CharacterCard[]>('characters', [DEFAULT_CHARACTER]),
@@ -80,11 +101,17 @@ export default function App() {
         dbGet<PresetConfig[]>('presets', DEFAULT_PRESETS),
         dbGet<string>('activePresetId', DEFAULT_PRESETS[0].id),
         dbGet<RegexRule[]>('regexRules', DEFAULT_REGEX_RULES),
+        dbGet<LittleWhiteBoxConfig>('lwbConfig', DEFAULT_LWB_CONFIG),
+        dbGet<LittleWhiteBoxData>('lwbData', EMPTY_LWB_DATA),
       ]);
 
       const validChars = savedChars.length > 0 ? savedChars : [DEFAULT_CHARACTER];
       const targetChar = validChars.find((c) => c.id === savedActiveChar) || validChars[0];
-      const validPresets = savedPresets.length > 0 ? savedPresets : DEFAULT_PRESETS;
+      const basePresets = savedPresets.length > 0 ? savedPresets : DEFAULT_PRESETS;
+      // 确保内置 Ny-1.4.5 预设对已有本地缓存的用户也自动可见
+      const validPresets = basePresets.some((p) => p.id === NY_PRESET.id)
+        ? basePresets
+        : [NY_PRESET, ...basePresets];
       const targetPreset = validPresets.find((p) => p.id === savedActivePresetId) || validPresets[0];
 
       setApiConfig({ ...DEFAULT_API_CONFIG, ...savedApi });
@@ -95,6 +122,8 @@ export default function App() {
       setPresets(validPresets);
       setActivePresetId(targetPreset.id);
       setRegexRules(savedRegex);
+      setLwbConfig({ ...DEFAULT_LWB_CONFIG, ...savedLwbConfig });
+      setLwbData({ ...EMPTY_LWB_DATA, ...savedLwbData });
       setHydrated(true);
     })();
   }, []);
@@ -140,6 +169,16 @@ export default function App() {
     dbSet('regexRules', regexRules);
   }, [regexRules, hydrated]);
 
+  useEffect(() => {
+    if (!hydrated) return;
+    dbSet('lwbConfig', lwbConfig);
+  }, [lwbConfig, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    dbSet('lwbData', lwbData);
+  }, [lwbData, hydrated]);
+
   const activeCharacter =
     characters.find((c) => c.id === activeCharId) || characters[0] || DEFAULT_CHARACTER;
 
@@ -178,6 +217,9 @@ export default function App() {
     abortRef.current = controller;
 
     const char = characters.find((c) => c.id === charId) || activeCharacter;
+    const currentMemories = getCharMemories(lwbData, charId);
+    const currentState = getCharState(lwbData, charId);
+
     const promptMessages = buildChatMessages({
       character: char,
       apiConfig,
@@ -185,10 +227,13 @@ export default function App() {
       worldBooks,
       activePreset,
       regexRules,
+      lwbConfig,
+      memories: currentMemories,
+      roleplayState: currentState,
     });
 
     try {
-      await streamChatCompletion({
+      const fullReply = await streamChatCompletion({
         config: apiConfig,
         messages: promptMessages,
         signal: controller.signal,
@@ -203,6 +248,45 @@ export default function App() {
           );
         },
       });
+
+      // 解析并自动合并小白X 状态栏更新
+      if (lwbConfig.enabled && fullReply) {
+        const { cleanText, nextState, updated } = extractAndMergeState(fullReply, currentState);
+        if (updated) {
+          setLwbData((prev) => ({
+            ...prev,
+            stateByChar: { ...prev.stateByChar, [charId]: nextState },
+          }));
+          updateSessionMessages(charId, (prev) =>
+            prev.map((m) => {
+              if (m.id !== targetAssistantMsgId) return m;
+              const nextSwipes = [...m.swipes];
+              nextSwipes[swipeIndex] = cleanText;
+              return { ...m, swipes: nextSwipes };
+            })
+          );
+        }
+      }
+
+      // 若开启自动总结且达到间隔层数，后台用独立后勤模型总结
+      const totalMsgsAfter = historyForPrompt.length + 1;
+      if (
+        lwbConfig.enabled &&
+        lwbConfig.autoSummarizeEvery > 0 &&
+        totalMsgsAfter >= lwbConfig.autoSummarizeEvery &&
+        totalMsgsAfter % lwbConfig.autoSummarizeEvery === 0
+      ) {
+        handleRunSummarize(charId, [
+          ...historyForPrompt,
+          {
+            id: targetAssistantMsgId,
+            role: 'assistant',
+            swipes: [fullReply],
+            activeSwipe: 0,
+            timestamp: Date.now(),
+          },
+        ]);
+      }
     } catch (err) {
       if ((err as Error)?.name !== 'AbortError') {
         setErrorText(err instanceof Error ? err.message : '生成失败，请检查网络或 API Key');
@@ -281,6 +365,76 @@ export default function App() {
     );
   };
 
+  const handleRunSummarize = async (
+    targetCharId = activeCharacter.id,
+    overrideMessages?: ChatMessage[]
+  ) => {
+    if (summarizing) return;
+    setSummarizing(true);
+    try {
+      const char = characters.find((c) => c.id === targetCharId) || activeCharacter;
+      const msgs = overrideMessages || (sessions[targetCharId]?.messages ?? activeSession.messages);
+      const existing = getCharMemories(lwbData, targetCharId);
+      const item = await generatePlotSummary({
+        apiConfig,
+        lwbConfig,
+        character: char,
+        messages: msgs,
+        existingMemories: existing,
+      });
+      setLwbData((prev) => ({
+        ...prev,
+        memoriesByChar: {
+          ...prev.memoriesByChar,
+          [targetCharId]: [...getCharMemories(prev, targetCharId), item],
+        },
+      }));
+    } catch (err) {
+      setErrorText(err instanceof Error ? err.message : '剧情总结失败');
+    } finally {
+      setSummarizing(false);
+    }
+  };
+
+  const handleCreateSave = (name: string) => {
+    const charId = activeCharacter.id;
+    const slot: SaveSlot = {
+      id: createId('save'),
+      name,
+      savedAt: Date.now(),
+      messages: JSON.parse(JSON.stringify(activeSession.messages)),
+      state: JSON.parse(JSON.stringify(getCharState(lwbData, charId))),
+      memories: JSON.parse(JSON.stringify(getCharMemories(lwbData, charId))),
+    };
+    setLwbData((prev) => ({
+      ...prev,
+      savesByChar: {
+        ...prev.savesByChar,
+        [charId]: [slot, ...(prev.savesByChar[charId] || [])],
+      },
+    }));
+  };
+
+  const handleLoadSave = (slot: SaveSlot) => {
+    const charId = activeCharacter.id;
+    setSessions((prev) => ({
+      ...prev,
+      [charId]: {
+        ...(prev[charId] || createInitialSession(activeCharacter)),
+        messages: JSON.parse(JSON.stringify(slot.messages)),
+        updatedAt: Date.now(),
+      },
+    }));
+    setLwbData((prev) => ({
+      ...prev,
+      stateByChar: { ...prev.stateByChar, [charId]: JSON.parse(JSON.stringify(slot.state)) },
+      memoriesByChar: {
+        ...prev.memoriesByChar,
+        [charId]: JSON.parse(JSON.stringify(slot.memories)),
+      },
+    }));
+  };
+
   const handleNewChat = () => {
     setSessions((prev) => ({
       ...prev,
@@ -336,6 +490,14 @@ export default function App() {
             onDeleteMessage={handleDeleteMessage}
             onNewChat={handleNewChat}
             onOpenSettings={() => setTab('settings')}
+            onOpenLittleWhiteBox={() => setLwbOpen(true)}
+            lwbBadgeText={
+              getCharMemories(lwbData, activeCharacter.id).length > 0
+                ? `${getCharMemories(lwbData, activeCharacter.id).length}记`
+                : undefined
+            }
+            ttsEnabled={lwbConfig.ttsEnabled}
+            ttsRate={lwbConfig.ttsRate}
           />
         )}
 
@@ -375,6 +537,45 @@ export default function App() {
 
         {tab === 'settings' && <SettingsView config={apiConfig} onChange={setApiConfig} />}
       </main>
+
+      {lwbOpen && (
+        <LittleWhiteBoxDrawer
+          characterName={activeCharacter.name}
+          config={lwbConfig}
+          memories={getCharMemories(lwbData, activeCharacter.id)}
+          state={getCharState(lwbData, activeCharacter.id)}
+          saves={lwbData.savesByChar[activeCharacter.id] || []}
+          summarizing={summarizing}
+          onClose={() => setLwbOpen(false)}
+          onChangeConfig={setLwbConfig}
+          onRunSummarize={() => handleRunSummarize()}
+          onChangeMemories={(next: MemoryItem[]) =>
+            setLwbData((prev) => ({
+              ...prev,
+              memoriesByChar: { ...prev.memoriesByChar, [activeCharacter.id]: next },
+            }))
+          }
+          onChangeState={(next: RoleplayState) =>
+            setLwbData((prev) => ({
+              ...prev,
+              stateByChar: { ...prev.stateByChar, [activeCharacter.id]: next },
+            }))
+          }
+          onCreateSave={handleCreateSave}
+          onLoadSave={handleLoadSave}
+          onDeleteSave={(slotId) =>
+            setLwbData((prev) => ({
+              ...prev,
+              savesByChar: {
+                ...prev.savesByChar,
+                [activeCharacter.id]: (prev.savesByChar[activeCharacter.id] || []).filter(
+                  (s) => s.id !== slotId
+                ),
+              },
+            }))
+          }
+        />
+      )}
 
       <nav className="bottom-nav">
         <button

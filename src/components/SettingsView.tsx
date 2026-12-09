@@ -131,7 +131,7 @@ export default function SettingsView({ config, onChange }: SettingsViewProps) {
             <input
               type="range"
               min={0}
-              max={1.5}
+              max={2}
               step={0.05}
               style={{ width: '100%', accentColor: '#d6b278' }}
               value={config.temperature}

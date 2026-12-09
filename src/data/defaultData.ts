@@ -1,4 +1,6 @@
 import type { CharacterCard, PresetConfig, RegexRule, WorldBook } from '../types';
+import nyPresetRaw from './ny-1.4.5.json';
+import { parsePresetObject } from '../utils/pluginParser';
 
 export const DEFAULT_CHARACTER: CharacterCard = {
   id: 'char_default_lilith',
@@ -18,7 +20,14 @@ export const DEFAULT_CHARACTER: CharacterCard = {
   createdAt: 1700000000000,
 };
 
+export const NY_PRESET: PresetConfig = parsePresetObject(
+  nyPresetRaw as unknown as Record<string, unknown>,
+  'Ny-1.4.5',
+  'preset_ny_1_4_5'
+);
+
 export const DEFAULT_PRESETS: PresetConfig[] = [
+  NY_PRESET,
   {
     id: 'preset_immersive',
     name: '暗夜小说沉浸预设',
@@ -58,8 +67,8 @@ export const DEFAULT_WORLD_BOOKS: WorldBook[] = [
 export const DEFAULT_REGEX_RULES: RegexRule[] = [
   {
     id: 'regex_hide_think',
-    name: '折叠思考标签 <think>',
-    pattern: '<think>([\\s\\S]*?)<\\/think>',
+    name: '折叠思考标签 <think> / <thinking>',
+    pattern: '<(?:think|thinking)>([\\s\\S]*?)<\\/(?:think|thinking)>',
     flags: 'gi',
     replacement:
       '<details class="think-box"><summary>思考过程（点击展开）</summary><div class="think-content">$1</div></details>',

@@ -2,11 +2,15 @@ import type {
   ApiConfig,
   CharacterCard,
   ChatMessage,
+  LittleWhiteBoxConfig,
+  MemoryItem,
   PresetConfig,
   RegexRule,
+  RoleplayState,
   WorldBook,
 } from '../types';
 import type { OpenAIMessage } from './apiClient';
+import { stripLwbStateTags } from './littleWhiteBox';
 
 // 替换酒馆标准宏变量 {{char}} 和 {{user}}
 export function replaceMacros(text: string, charName: string, userName: string): string {
@@ -87,6 +91,9 @@ export function buildChatMessages(params: {
   worldBooks?: WorldBook[];
   activePreset?: PresetConfig;
   regexRules?: RegexRule[];
+  lwbConfig?: LittleWhiteBoxConfig;
+  memories?: MemoryItem[];
+  roleplayState?: RoleplayState;
 }): OpenAIMessage[] {
   const {
     character,
@@ -95,6 +102,9 @@ export function buildChatMessages(params: {
     worldBooks = [],
     activePreset,
     regexRules = [],
+    lwbConfig,
+    memories = [],
+    roleplayState,
   } = params;
 
   const charName = character.name;
@@ -145,6 +155,37 @@ export function buildChatMessages(params: {
     systemParts.push(`[关于 ${userName}]\n${macro(apiConfig.userPersona.trim())}`);
   }
 
+  // 注入小白X 长期记忆总结
+  if (lwbConfig?.enabled && memories.length > 0) {
+    const memoText = memories
+      .slice(-6)
+      .map((m, idx) => `${idx + 1}. ${m.summary}`)
+      .join('\n');
+    systemParts.push(`[长期剧情记忆总结]\n${memoText}`);
+  }
+
+  // 注入小白X 当前角色状态、地点、背包与任务
+  if (lwbConfig?.enabled && roleplayState) {
+    const statsLine = Object.entries(roleplayState.stats)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(' | ');
+    const questsLine = roleplayState.quests
+      .map((q) => `- [${q.status === 'done' ? '已完成' : '进行中'}] ${q.title}${q.note ? `（${q.note}）` : ''}`)
+      .join('\n');
+    systemParts.push(
+      [
+        `[当前 RPG 状态栏]`,
+        `地点：${roleplayState.location}`,
+        `钱包：${roleplayState.currencyAmount} ${roleplayState.currencyName}`,
+        statsLine ? `属性：${statsLine}` : '',
+        roleplayState.inventory.length > 0 ? `背包：${roleplayState.inventory.join('、')}` : '',
+        questsLine ? `任务：\n${questsLine}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n')
+    );
+  }
+
   const result: OpenAIMessage[] = [
     { role: 'system', content: systemParts.join('\n\n---\n\n') },
   ];
@@ -152,17 +193,27 @@ export function buildChatMessages(params: {
   // 取最近 30 条历史对话，避免超出 token 预算
   const history = messages.slice(-30);
   for (const m of history) {
-    const raw = getActiveMessageText(m);
+    const raw = stripLwbStateTags(getActiveMessageText(m));
     const processed = applyRegexRules(macro(raw), regexRules, 'prompt');
     if (processed.trim()) {
       result.push({ role: m.role, content: processed });
     }
   }
 
+  const postParts: string[] = [];
   if (activePreset?.postHistoryInstructions?.trim()) {
+    postParts.push(macro(activePreset.postHistoryInstructions.trim()));
+  }
+  if (lwbConfig?.enabled && lwbConfig.injectStateProtocol) {
+    postParts.push(
+      `【状态同步协议】如本轮剧情引起地点、好感度/心情、金钱、背包、任务或手机私信变化，请在正文结束后另起一行附带一个合法 JSON 标签（不要用代码块包裹），格式如下：\n<lwb_state>{"location":"地点","currencyAmount":50,"stats":{"好感度":26,"心情":"愉悦"},"newOsMessage":{"sender":"发送人","content":"可选新私信"}}</lwb_state>\n只填写发生变化的字段即可；若无变化可省略该标签。`
+    );
+  }
+
+  if (postParts.length > 0) {
     result.push({
       role: 'system',
-      content: macro(activePreset.postHistoryInstructions.trim()),
+      content: postParts.join('\n\n'),
     });
   }
 

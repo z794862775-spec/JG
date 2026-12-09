@@ -67,31 +67,62 @@ export async function parseWorldBookFile(file: File): Promise<WorldBook> {
   };
 }
 
-// 导入酒馆预设 JSON（兼容 SillyTavern OpenAI Chat Completion Preset 与简易预设）
-export async function parsePresetFile(file: File): Promise<PresetConfig> {
-  const text = await file.text();
-  const raw = JSON.parse(text) as Record<string, unknown>;
-  const baseName = file.name.replace(/\.json$/i, '');
-
+// 同步解析酒馆预设 JSON 对象（兼容 SillyTavern prompt_order 与简易预设）
+export function parsePresetObject(
+  raw: Record<string, unknown>,
+  fallbackName = '导入的预设',
+  fixedId?: string
+): PresetConfig {
   let systemPrompt = String(raw.systemPrompt || raw.system_prompt || '');
   let postHistoryInstructions = String(
-    raw.postHistoryInstructions || raw.post_history_instructions || raw.jailbreak || ''
+    raw.postHistoryInstructions || raw.post_history_instructions || ''
   );
 
-  // 兼容 SillyTavern 的 prompts 数组格式
+  // 兼容 SillyTavern 的 prompts + prompt_order 结构，按 chatHistory 前后精准拆分
   if (Array.isArray(raw.prompts)) {
-    const enabledPrompts = (raw.prompts as Record<string, unknown>[]).filter(
-      (p) => p && typeof p === 'object' && p.enabled !== false && typeof p.content === 'string' && p.content.trim()
-    );
+    const promptMap = new Map<string, Record<string, unknown>>();
+    for (const p of raw.prompts as Record<string, unknown>[]) {
+      if (p && typeof p === 'object' && typeof p.identifier === 'string') {
+        promptMap.set(p.identifier, p);
+      }
+    }
+
+    const orderGroups = Array.isArray(raw.prompt_order)
+      ? (raw.prompt_order as { order?: { identifier: string; enabled?: boolean }[] }[])
+      : [];
+    const primaryOrder = orderGroups[0]?.order;
+
+    const orderedItems: Record<string, unknown>[] = [];
+    if (Array.isArray(primaryOrder) && primaryOrder.length > 0) {
+      for (const item of primaryOrder) {
+        if (item.enabled === false) continue;
+        const found = promptMap.get(item.identifier);
+        if (found) orderedItems.push(found);
+      }
+    } else {
+      for (const p of raw.prompts as Record<string, unknown>[]) {
+        if (p && typeof p === 'object' && p.enabled !== false) orderedItems.push(p);
+      }
+    }
+
     const sysParts: string[] = [];
     const postParts: string[] = [];
+    let afterHistory = false;
 
-    for (const p of enabledPrompts) {
-      const id = String(p.identifier || p.name || '').toLowerCase();
-      const content = String(p.content).trim();
-      if (id.includes('jailbreak') || id.includes('post') || id.includes('nsfw')) {
+    for (const p of orderedItems) {
+      const id = String(p.identifier || '').toLowerCase();
+      if (id === 'chathistory') {
+        afterHistory = true;
+        continue;
+      }
+      if (p.marker) continue;
+      if (p.enabled === false) continue;
+      const content = typeof p.content === 'string' ? p.content.trim() : '';
+      if (!content) continue;
+
+      if (afterHistory || id === 'jailbreak') {
         postParts.push(content);
-      } else if (!p.marker) {
+      } else {
         sysParts.push(content);
       }
     }
@@ -105,8 +136,8 @@ export async function parsePresetFile(file: File): Promise<PresetConfig> {
   }
 
   return {
-    id: createId('preset'),
-    name: String(raw.name || baseName || '导入的预设'),
+    id: fixedId || createId('preset'),
+    name: String(raw.name || fallbackName),
     systemPrompt:
       systemPrompt ||
       '你正在扮演「{{char}}」，与「{{user}}」进行沉浸式文字角色扮演，保持细腻的文风与人物一致性。',
@@ -115,6 +146,14 @@ export async function parsePresetFile(file: File): Promise<PresetConfig> {
     topP: Number(raw.top_p ?? raw.topP ?? 0.95),
     maxTokens: Number(raw.openai_max_tokens ?? raw.maxTokens ?? raw.max_tokens ?? 1200),
   };
+}
+
+// 导入酒馆预设 JSON 文件
+export async function parsePresetFile(file: File): Promise<PresetConfig> {
+  const text = await file.text();
+  const raw = JSON.parse(text) as Record<string, unknown>;
+  const baseName = file.name.replace(/\.json$/i, '');
+  return parsePresetObject(raw, baseName || '导入的预设');
 }
 
 // 导入酒馆正则 JSON（兼容单条或数组）
