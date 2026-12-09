@@ -20,7 +20,7 @@ export const DEFAULT_API_CONFIG: ApiConfig = {
   model: 'gpt-oss-120b',
   temperature: 0.85,
   topP: 0.95,
-  maxTokens: 1200,
+  maxTokens: 2400,
   stream: true,
   userName: '旅人',
   userPersona: '',
@@ -99,57 +99,124 @@ export async function streamChatCompletion(params: {
 
   const contentType = response.headers.get('content-type') || '';
 
+  const formatEmptyError = (finishReason: string, upstreamErr: string, rawHint: string) => {
+    if (upstreamErr) return `上游模型报错：${upstreamErr}`;
+    if (finishReason === 'content_filter') {
+      return '触发了 Azure 内容过滤（finish_reason: content_filter）。建议切回「暗夜小说沉浸预设」或避免敏感/越狱词。';
+    }
+    if (finishReason === 'length') {
+      return '模型思考耗尽了最大输出长度（finish_reason: length）。请在「API 设置」把 Max Tokens 调大到 2500 以上重试。';
+    }
+    return `响应结束但未收到文本（finish_reason: ${finishReason || 'unknown'}${rawHint ? ` · ${rawHint}` : ''}）。`;
+  };
+
   // 非流式 JSON 响应
   if (!enableStream || !contentType.includes('text/event-stream') || !response.body) {
     const data = await response.json();
-    const content: string =
-      data?.choices?.[0]?.message?.content ??
-      data?.choices?.[0]?.text ??
-      '';
-    if (!content) {
-      throw new Error('模型返回为空（可能触发了 Azure 内容过滤，请尝试调整提示词或重试）。');
+    if (data?.error?.message) {
+      throw new Error(`上游模型报错：${data.error.message}`);
     }
-    onDelta(content, content);
-    return content;
+    const choice = data?.choices?.[0];
+    const msg = choice?.message;
+    const reasoning: string = msg?.reasoning_content ?? msg?.reasoning ?? '';
+    const mainContent: string = msg?.content ?? choice?.text ?? '';
+    const combined =
+      reasoning && mainContent
+        ? `<think>${reasoning}</think>\n\n${mainContent}`
+        : mainContent || (reasoning ? `<think>${reasoning}</think>` : '');
+
+    if (!combined.trim()) {
+      throw new Error(formatEmptyError(String(choice?.finish_reason || ''), '', ''));
+    }
+    onDelta(combined, combined);
+    return combined;
   }
 
-  // SSE 流式读取
+  // SSE 流式读取（同时兼容 content 与 reasoning_content / reasoning）
   const reader = response.body.getReader();
   const decoder = new TextDecoder('utf-8');
   let buffer = '';
-  let fullText = '';
+  let reasoningText = '';
+  let contentText = '';
+  let finishReason = '';
+  let upstreamErr = '';
+  let lastDataPreview = '';
+
+  const buildCombined = () => {
+    if (reasoningText && contentText) {
+      return `<think>${reasoningText}</think>\n\n${contentText}`;
+    }
+    if (contentText) return contentText;
+    if (reasoningText) return `<think>${reasoningText}</think>`;
+    return '';
+  };
+
+  const processLine = (rawLine: string) => {
+    const line = rawLine.trim();
+    if (!line || !line.startsWith('data:')) return;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+    lastDataPreview = dataStr.slice(0, 120);
+
+    try {
+      const parsed = JSON.parse(dataStr);
+      if (parsed?.error?.message) {
+        upstreamErr = String(parsed.error.message);
+        return;
+      }
+      const choice = parsed?.choices?.[0];
+      if (!choice) return;
+      if (choice.finish_reason) {
+        finishReason = String(choice.finish_reason);
+      }
+
+      const deltaObj = choice.delta || choice.message || {};
+      const rChunk: string =
+        typeof deltaObj.reasoning_content === 'string'
+          ? deltaObj.reasoning_content
+          : typeof deltaObj.reasoning === 'string'
+            ? deltaObj.reasoning
+            : '';
+      const cChunk: string =
+        typeof deltaObj.content === 'string'
+          ? deltaObj.content
+          : typeof choice.text === 'string'
+            ? choice.text
+            : '';
+
+      if (rChunk || cChunk) {
+        reasoningText += rChunk;
+        contentText += cChunk;
+        const combined = buildCombined();
+        onDelta(cChunk || rChunk, combined);
+      }
+    } catch {
+      // 忽略不完整的半截 JSON 行
+    }
+  };
 
   while (true) {
     const { done, value } = await reader.read();
     if (done) break;
     buffer += decoder.decode(value, { stream: true });
 
-    const lines = buffer.split('\n');
+    const lines = buffer.split(/\r?\n/);
     buffer = lines.pop() ?? '';
-
     for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line || !line.startsWith('data:')) continue;
-      const dataStr = line.slice(5).trim();
-      if (dataStr === '[DONE]') continue;
-
-      try {
-        const parsed = JSON.parse(dataStr);
-        const delta = parsed?.choices?.[0]?.delta?.content;
-        if (typeof delta === 'string' && delta.length > 0) {
-          fullText += delta;
-          onDelta(delta, fullText);
-        }
-      } catch {
-        // 忽略不完整的半截 JSON 行
-      }
+      processLine(rawLine);
     }
   }
 
-  if (!fullText) {
-    throw new Error('流式响应结束但未收到文本（可能触发了内容过滤）。');
+  // 处理末尾可能残留的无换行最后一行
+  if (buffer.trim()) {
+    processLine(buffer);
   }
-  return fullText;
+
+  const finalText = buildCombined();
+  if (!finalText.trim()) {
+    throw new Error(formatEmptyError(finishReason, upstreamErr, lastDataPreview));
+  }
+  return finalText;
 }
 
 export async function testApiConnection(config: ApiConfig): Promise<string> {
@@ -160,7 +227,7 @@ export async function testApiConnection(config: ApiConfig): Promise<string> {
   const req = resolveFetchRequest(targetUrl, config.apiKey.trim(), {
     model: config.model.trim(),
     messages: [{ role: 'user', content: 'Hi, reply with OK only.' }],
-    max_tokens: 16,
+    max_tokens: 64,
     stream: false,
   });
 
@@ -176,6 +243,7 @@ export async function testApiConnection(config: ApiConfig): Promise<string> {
   }
 
   const json = await res.json();
-  const reply = json?.choices?.[0]?.message?.content || 'OK';
-  return `连接成功！模型返回：${String(reply).trim()}`;
+  const msg = json?.choices?.[0]?.message;
+  const reply = msg?.content || msg?.reasoning_content || 'OK';
+  return `连接成功！模型返回：${String(reply).trim().slice(0, 60)}`;
 }
