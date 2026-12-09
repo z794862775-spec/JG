@@ -114,7 +114,23 @@ export function buildChatMessages(params: {
   const triggered = collectTriggeredWorldEntries(worldBooks, messages);
   const systemParts: string[] = [];
 
-  if (activePreset?.systemPrompt?.trim()) {
+  const hasPresetEntries = Boolean(activePreset?.entries && activePreset.entries.length > 0);
+  const enabledBeforeEntries = hasPresetEntries
+    ? activePreset!.entries!.filter(
+        (e) => e.enabled && e.position === 'before_history' && e.content.trim()
+      )
+    : [];
+  const enabledAfterEntries = hasPresetEntries
+    ? activePreset!.entries!.filter(
+        (e) => e.enabled && e.position === 'after_history' && e.content.trim()
+      )
+    : [];
+
+  if (hasPresetEntries) {
+    if (enabledBeforeEntries.length > 0) {
+      systemParts.push(enabledBeforeEntries.map((e) => macro(e.content.trim())).join('\n\n'));
+    }
+  } else if (activePreset?.systemPrompt?.trim()) {
     systemParts.push(macro(activePreset.systemPrompt.trim()));
   } else {
     systemParts.push(
@@ -201,7 +217,11 @@ export function buildChatMessages(params: {
   }
 
   const postParts: string[] = [];
-  if (activePreset?.postHistoryInstructions?.trim()) {
+  if (hasPresetEntries) {
+    for (const e of enabledAfterEntries) {
+      result.push({ role: e.role, content: macro(e.content.trim()) });
+    }
+  } else if (activePreset?.postHistoryInstructions?.trim()) {
     postParts.push(macro(activePreset.postHistoryInstructions.trim()));
   }
   if (lwbConfig?.enabled && lwbConfig.injectStateProtocol) {

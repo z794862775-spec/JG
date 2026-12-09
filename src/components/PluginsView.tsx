@@ -11,7 +11,13 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { PresetConfig, RegexRule, WorldBook, WorldBookEntry } from '../types';
+import type {
+  PresetConfig,
+  PresetPromptEntry,
+  RegexRule,
+  WorldBook,
+  WorldBookEntry,
+} from '../types';
 import { parsePresetFile, parseRegexFile, parseWorldBookFile } from '../utils/pluginParser';
 import { createId } from '../utils/storage';
 
@@ -50,6 +56,13 @@ export default function PluginsView({
     keysText: string;
   } | null>(null);
   const [editingPreset, setEditingPreset] = useState<PresetConfig | null>(null);
+  const [editingPresetEntry, setEditingPresetEntry] = useState<{
+    presetId: string;
+    entry: PresetPromptEntry;
+  } | null>(null);
+  const [expandedPresetId, setExpandedPresetId] = useState<string>('');
+  const [presetEntrySearch, setPresetEntrySearch] = useState('');
+  const [presetOnlyEnabled, setPresetOnlyEnabled] = useState(false);
   const [editingRegex, setEditingRegex] = useState<RegexRule | null>(null);
 
   const wbInputRef = useRef<HTMLInputElement>(null);
@@ -529,6 +542,23 @@ export default function PluginsView({
           <>
             {presets.map((preset) => {
               const isActive = preset.id === activePresetId;
+              const entries = preset.entries || [];
+              const enabledCount = entries.filter((e) => e.enabled).length;
+              const isExpanded = expandedPresetId === preset.id;
+              const filteredEntries = isExpanded
+                ? entries.filter((e) => {
+                    if (presetOnlyEnabled && !e.enabled) return false;
+                    if (presetEntrySearch.trim()) {
+                      const q = presetEntrySearch.trim().toLowerCase();
+                      return (
+                        e.name.toLowerCase().includes(q) ||
+                        e.content.toLowerCase().includes(q)
+                      );
+                    }
+                    return true;
+                  })
+                : [];
+
               return (
                 <div key={preset.id} className={`card ${isActive ? 'card-active' : ''}`}>
                   <div
@@ -549,17 +579,19 @@ export default function PluginsView({
                       color: '#bba992',
                       marginBottom: 10,
                       display: '-webkit-box',
-                      WebkitLineClamp: 3,
+                      WebkitLineClamp: 2,
                       WebkitBoxOrient: 'vertical',
                       overflow: 'hidden',
                     }}
                   >
-                    {preset.systemPrompt || '（无系统提示词）'}
+                    {entries.length > 0
+                      ? `包含 ${entries.length} 条可勾选小预设（当前已开启 ${enabledCount} 条）`
+                      : preset.systemPrompt || '（无系统提示词）'}
                   </div>
                   <div style={{ fontSize: 11, color: '#867663', marginBottom: 10 }}>
                     温度 {preset.temperature} · Top-P {preset.topP} · Max Tokens {preset.maxTokens}
                   </div>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <button
                       className={`btn ${isActive ? '' : 'btn-primary'}`}
                       style={{ flex: 1, padding: '6px 10px' }}
@@ -571,6 +603,22 @@ export default function PluginsView({
                     >
                       <Check size={14} /> {isActive ? '重新同步参数' : '启用该预设'}
                     </button>
+                    {entries.length > 0 && (
+                      <button
+                        className="btn"
+                        style={{
+                          padding: '6px 10px',
+                          borderColor: isExpanded ? 'var(--border-accent)' : undefined,
+                          color: isExpanded ? 'var(--accent-gold-strong)' : undefined,
+                        }}
+                        onClick={() => {
+                          setExpandedPresetId(isExpanded ? '' : preset.id);
+                          setPresetEntrySearch('');
+                        }}
+                      >
+                        {isExpanded ? <ChevronUp size={14} /> : <ChevronDown size={14} />} 小预设 ({enabledCount}/{entries.length})
+                      </button>
+                    )}
                     <button
                       className="btn"
                       style={{ padding: '6px 10px' }}
@@ -592,6 +640,126 @@ export default function PluginsView({
                       </button>
                     )}
                   </div>
+
+                  {isExpanded && entries.length > 0 && (
+                    <div
+                      style={{
+                        marginTop: 12,
+                        paddingTop: 10,
+                        borderTop: '1px solid var(--border-subtle)',
+                      }}
+                    >
+                      <div style={{ display: 'flex', gap: 6, marginBottom: 10 }}>
+                        <input
+                          className="input"
+                          style={{ flex: 1, padding: '7px 10px', fontSize: 12 }}
+                          placeholder="搜索小预设（如 时间框 / 心理 / 防抢话 / Sogon）..."
+                          value={presetEntrySearch}
+                          onChange={(e) => setPresetEntrySearch(e.target.value)}
+                        />
+                        <button
+                          className={`chip ${presetOnlyEnabled ? 'active' : ''}`}
+                          style={{ whiteSpace: 'nowrap' }}
+                          onClick={() => setPresetOnlyEnabled((v) => !v)}
+                        >
+                          {presetOnlyEnabled ? '仅已开 ✓' : '仅已开'}
+                        </button>
+                      </div>
+
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                          maxHeight: 360,
+                          overflowY: 'auto',
+                        }}
+                      >
+                        {filteredEntries.map((entry) => (
+                          <div
+                            key={entry.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 8,
+                              padding: '8px 10px',
+                              borderRadius: 9,
+                              background: 'var(--bg-deep)',
+                              border: `1px solid ${
+                                entry.enabled ? 'var(--border-accent)' : 'var(--border-subtle)'
+                              }`,
+                            }}
+                          >
+                            <label
+                              style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 8,
+                                flex: 1,
+                                minWidth: 0,
+                                cursor: 'pointer',
+                              }}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={entry.enabled}
+                                style={{ width: 16, height: 16, accentColor: '#d6b278', flexShrink: 0 }}
+                                onChange={(e) => {
+                                  const checked = e.target.checked;
+                                  onChangePresets(
+                                    presets.map((p) =>
+                                      p.id !== preset.id
+                                        ? p
+                                        : {
+                                            ...p,
+                                            entries: (p.entries || []).map((it) =>
+                                              it.id === entry.id ? { ...it, enabled: checked } : it
+                                            ),
+                                          }
+                                    )
+                                  );
+                                }}
+                              />
+                              <span
+                                style={{
+                                  fontSize: 13,
+                                  color: entry.enabled ? '#f2e8d8' : '#867663',
+                                  whiteSpace: 'nowrap',
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                }}
+                              >
+                                {entry.name}
+                              </span>
+                            </label>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 4, flexShrink: 0 }}>
+                              <span className="tag">
+                                {entry.position === 'after_history' ? '后' : '前'}
+                              </span>
+                              <button
+                                className="mini-btn"
+                                title="查看或编辑该条目"
+                                onClick={() =>
+                                  setEditingPresetEntry({
+                                    presetId: preset.id,
+                                    entry: { ...entry },
+                                  })
+                                }
+                              >
+                                <Edit3 size={12} />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                        {filteredEntries.length === 0 && (
+                          <div style={{ textAlign: 'center', fontSize: 12, color: '#867663', padding: 12 }}>
+                            没有匹配的小预设条目
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -829,6 +997,76 @@ export default function PluginsView({
               </button>
               <button className="btn btn-primary" onClick={handleSavePreset}>
                 保存预设
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ===== 小预设单条目编辑弹窗 ===== */}
+      {editingPresetEntry && (
+        <div className="modal-backdrop" onClick={() => setEditingPresetEntry(null)}>
+          <div className="modal-sheet" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>小预设 · {editingPresetEntry.entry.name}</h3>
+              <button className="mini-btn" onClick={() => setEditingPresetEntry(null)}>
+                关闭
+              </button>
+            </div>
+            <div className="modal-body">
+              <div className="field">
+                <label>条目名称</label>
+                <input
+                  className="input"
+                  value={editingPresetEntry.entry.name}
+                  onChange={(e) =>
+                    setEditingPresetEntry({
+                      ...editingPresetEntry,
+                      entry: { ...editingPresetEntry.entry, name: e.target.value },
+                    })
+                  }
+                />
+              </div>
+              <div className="field">
+                <label>提示词内容</label>
+                <textarea
+                  className="textarea"
+                  style={{ minHeight: 200 }}
+                  value={editingPresetEntry.entry.content}
+                  onChange={(e) =>
+                    setEditingPresetEntry({
+                      ...editingPresetEntry,
+                      entry: { ...editingPresetEntry.entry, content: e.target.value },
+                    })
+                  }
+                />
+              </div>
+            </div>
+            <div className="modal-footer">
+              <button className="btn" onClick={() => setEditingPresetEntry(null)}>
+                取消
+              </button>
+              <button
+                className="btn btn-primary"
+                onClick={() => {
+                  onChangePresets(
+                    presets.map((p) =>
+                      p.id !== editingPresetEntry.presetId
+                        ? p
+                        : {
+                            ...p,
+                            entries: (p.entries || []).map((it) =>
+                              it.id === editingPresetEntry.entry.id
+                                ? editingPresetEntry.entry
+                                : it
+                            ),
+                          }
+                    )
+                  );
+                  setEditingPresetEntry(null);
+                }}
+              >
+                保存条目
               </button>
             </div>
           </div>

@@ -147,7 +147,7 @@ export default function SettingsView({ config, onChange }: SettingsViewProps) {
             <input
               type="range"
               min={200}
-              max={4096}
+              max={8192}
               step={100}
               style={{ width: '100%', accentColor: '#d6b278' }}
               value={config.maxTokens}

@@ -1,5 +1,6 @@
 import type { CharacterCard, PresetConfig, RegexRule, WorldBook } from '../types';
 import nyPresetRaw from './ny-1.4.5.json';
+import nyFullPresetRaw from './ny-gemini-1.4.5-full.json';
 import { parsePresetObject } from '../utils/pluginParser';
 
 export const DEFAULT_CHARACTER: CharacterCard = {
@@ -20,13 +21,20 @@ export const DEFAULT_CHARACTER: CharacterCard = {
   createdAt: 1700000000000,
 };
 
+export const NY_FULL_PRESET: PresetConfig = parsePresetObject(
+  nyFullPresetRaw as unknown as Record<string, unknown>,
+  'Ny-Gemini-1.4.5 档案馆&Sogon&Sigon',
+  'preset_ny_gemini_1_4_5_full'
+);
+
 export const NY_PRESET: PresetConfig = parsePresetObject(
   nyPresetRaw as unknown as Record<string, unknown>,
-  'Ny-1.4.5',
+  'Ny-1.4.5（精简版）',
   'preset_ny_1_4_5'
 );
 
 export const DEFAULT_PRESETS: PresetConfig[] = [
+  NY_FULL_PRESET,
   NY_PRESET,
   {
     id: 'preset_immersive',
@@ -37,7 +45,7 @@ export const DEFAULT_PRESETS: PresetConfig[] = [
       '请紧扣上文剧情继续自然演绎 {{char}} 的下一段反应，字数控制在 200~500 字左右。',
     temperature: 0.85,
     topP: 0.95,
-    maxTokens: 1200,
+    maxTokens: 2400,
   },
 ];
 

@@ -1,4 +1,10 @@
-import type { PresetConfig, RegexRule, WorldBook, WorldBookEntry } from '../types';
+import type {
+  PresetConfig,
+  PresetPromptEntry,
+  RegexRule,
+  WorldBook,
+  WorldBookEntry,
+} from '../types';
 import { createId } from './storage';
 
 // 导入酒馆 / 类脑世界书 JSON
@@ -77,8 +83,9 @@ export function parsePresetObject(
   let postHistoryInstructions = String(
     raw.postHistoryInstructions || raw.post_history_instructions || ''
   );
+  let entries: PresetPromptEntry[] | undefined;
 
-  // 兼容 SillyTavern 的 prompts + prompt_order 结构，按 chatHistory 前后精准拆分
+  // 兼容 SillyTavern 的 prompts + prompt_order 结构，优先选 character_id=100001 或条目最多的排序组
   if (Array.isArray(raw.prompts)) {
     const promptMap = new Map<string, Record<string, unknown>>();
     for (const p of raw.prompts as Record<string, unknown>[]) {
@@ -88,52 +95,87 @@ export function parsePresetObject(
     }
 
     const orderGroups = Array.isArray(raw.prompt_order)
-      ? (raw.prompt_order as { order?: { identifier: string; enabled?: boolean }[] }[])
+      ? (raw.prompt_order as { character_id?: number; order?: { identifier: string; enabled?: boolean }[] }[])
       : [];
-    const primaryOrder = orderGroups[0]?.order;
 
-    const orderedItems: Record<string, unknown>[] = [];
-    if (Array.isArray(primaryOrder) && primaryOrder.length > 0) {
-      for (const item of primaryOrder) {
-        if (item.enabled === false) continue;
-        const found = promptMap.get(item.identifier);
-        if (found) orderedItems.push(found);
+    const bestGroup =
+      orderGroups.find((g) => g.character_id === 100001 && Array.isArray(g.order) && g.order.length > 0) ||
+      orderGroups.reduce<{ order?: { identifier: string; enabled?: boolean }[] } | undefined>(
+        (best, cur) =>
+          (cur.order?.length || 0) > (best?.order?.length || 0) ? cur : best,
+        undefined
+      );
+
+    const parsedEntries: PresetPromptEntry[] = [];
+    const seenIds = new Set<string>();
+    let afterHistory = false;
+
+    if (bestGroup?.order && bestGroup.order.length > 0) {
+      for (const item of bestGroup.order) {
+        const idLower = String(item.identifier || '').toLowerCase();
+        if (idLower === 'chathistory') {
+          afterHistory = true;
+          continue;
+        }
+        const p = promptMap.get(item.identifier);
+        if (!p || p.marker) continue;
+        seenIds.add(item.identifier);
+
+        const content = typeof p.content === 'string' ? p.content : '';
+        const roleRaw = String(p.role || 'system').toLowerCase();
+        const role: 'system' | 'user' | 'assistant' =
+          roleRaw === 'user' || roleRaw === 'assistant' ? roleRaw : 'system';
+
+        parsedEntries.push({
+          id: String(item.identifier),
+          name: String(p.name || item.identifier),
+          role,
+          content,
+          enabled: item.enabled !== undefined ? Boolean(item.enabled) : p.enabled !== false,
+          position: afterHistory || idLower === 'jailbreak' ? 'after_history' : 'before_history',
+        });
       }
     } else {
       for (const p of raw.prompts as Record<string, unknown>[]) {
-        if (p && typeof p === 'object' && p.enabled !== false) orderedItems.push(p);
+        if (!p || typeof p !== 'object' || p.marker) continue;
+        const id = String(p.identifier || createId('pe'));
+        const idLower = id.toLowerCase();
+        const roleRaw = String(p.role || 'system').toLowerCase();
+        const role: 'system' | 'user' | 'assistant' =
+          roleRaw === 'user' || roleRaw === 'assistant' ? roleRaw : 'system';
+        parsedEntries.push({
+          id,
+          name: String(p.name || id),
+          role,
+          content: typeof p.content === 'string' ? p.content : '',
+          enabled: p.enabled !== false,
+          position: idLower === 'jailbreak' ? 'after_history' : 'before_history',
+        });
       }
     }
 
-    const sysParts: string[] = [];
-    const postParts: string[] = [];
-    let afterHistory = false;
-
-    for (const p of orderedItems) {
-      const id = String(p.identifier || '').toLowerCase();
-      if (id === 'chathistory') {
-        afterHistory = true;
-        continue;
+    if (parsedEntries.length > 0) {
+      entries = parsedEntries;
+      const enabledBefore = parsedEntries
+        .filter((e) => e.enabled && e.position === 'before_history' && e.content.trim())
+        .map((e) => e.content.trim());
+      const enabledAfter = parsedEntries
+        .filter((e) => e.enabled && e.position === 'after_history' && e.content.trim())
+        .map((e) => e.content.trim());
+      if (enabledBefore.length > 0 && !systemPrompt) {
+        systemPrompt = enabledBefore.join('\n\n');
       }
-      if (p.marker) continue;
-      if (p.enabled === false) continue;
-      const content = typeof p.content === 'string' ? p.content.trim() : '';
-      if (!content) continue;
-
-      if (afterHistory || id === 'jailbreak') {
-        postParts.push(content);
-      } else {
-        sysParts.push(content);
+      if (enabledAfter.length > 0 && !postHistoryInstructions) {
+        postHistoryInstructions = enabledAfter.join('\n\n');
       }
-    }
-
-    if (sysParts.length > 0 && !systemPrompt) {
-      systemPrompt = sysParts.join('\n\n');
-    }
-    if (postParts.length > 0 && !postHistoryInstructions) {
-      postHistoryInstructions = postParts.join('\n\n');
     }
   }
+
+  const rawMaxTokens = Number(raw.openai_max_tokens ?? raw.maxTokens ?? raw.max_tokens ?? 2400);
+  // 限制在合理范围内（例如 20000 压到 4096 避免部分模型报错，用户可手动调至 8192）
+  const safeMaxTokens = Number.isFinite(rawMaxTokens)
+    ? Math.max(200, Math.min(8192, rawMaxTokens))
+    : 2400;
 
   return {
     id: fixedId || createId('preset'),
@@ -144,7 +186,8 @@ export function parsePresetObject(
     postHistoryInstructions,
     temperature: Number(raw.temperature ?? 0.85),
     topP: Number(raw.top_p ?? raw.topP ?? 0.95),
-    maxTokens: Number(raw.openai_max_tokens ?? raw.maxTokens ?? raw.max_tokens ?? 1200),
+    maxTokens: safeMaxTokens,
+    entries,
   };
 }
 

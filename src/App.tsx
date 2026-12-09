@@ -20,6 +20,7 @@ import {
   DEFAULT_PRESETS,
   DEFAULT_REGEX_RULES,
   DEFAULT_WORLD_BOOKS,
+  NY_FULL_PRESET,
   NY_PRESET,
 } from './data/defaultData';
 import { DEFAULT_API_CONFIG, streamChatCompletion } from './utils/apiClient';
@@ -108,10 +109,16 @@ export default function App() {
       const validChars = savedChars.length > 0 ? savedChars : [DEFAULT_CHARACTER];
       const targetChar = validChars.find((c) => c.id === savedActiveChar) || validChars[0];
       const basePresets = savedPresets.length > 0 ? savedPresets : DEFAULT_PRESETS;
-      // 确保内置 Ny-1.4.5 预设对已有本地缓存的用户也自动可见
-      const validPresets = basePresets.some((p) => p.id === NY_PRESET.id)
-        ? basePresets
-        : [NY_PRESET, ...basePresets];
+      // 确保内置 Ny 完整大预设与精简预设对已有本地缓存的用户也自动可见
+      let validPresets = basePresets.map((p) =>
+        p.id === NY_PRESET.id && !p.entries ? NY_PRESET : p
+      );
+      if (!validPresets.some((p) => p.id === NY_PRESET.id)) {
+        validPresets = [NY_PRESET, ...validPresets];
+      }
+      if (!validPresets.some((p) => p.id === NY_FULL_PRESET.id)) {
+        validPresets = [NY_FULL_PRESET, ...validPresets];
+      }
       const targetPreset = validPresets.find((p) => p.id === savedActivePresetId) || validPresets[0];
 
       setApiConfig({ ...DEFAULT_API_CONFIG, ...savedApi });

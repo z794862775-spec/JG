@@ -30,6 +30,15 @@ export interface WorldBook {
   entries: WorldBookEntry[];
 }
 
+export interface PresetPromptEntry {
+  id: string;
+  name: string;
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+  enabled: boolean;
+  position: 'before_history' | 'after_history';
+}
+
 export interface PresetConfig {
   id: string;
   name: string;
@@ -38,6 +47,8 @@ export interface PresetConfig {
   temperature: number;
   topP: number;
   maxTokens: number;
+  // 完整 SillyTavern 预设的可勾选小条目列表
+  entries?: PresetPromptEntry[];
 }
 
 export interface RegexRule {

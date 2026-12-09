@@ -74,14 +74,19 @@ export async function streamChatCompletion(params: {
   // 安卓原生 CapacitorHttp 拦截 fetch 时以整包返回更稳定，因此原生平台默认关闭 SSE 流式以防截断
   const enableStream = config.stream && !Capacitor.isNativePlatform();
 
-  const payload = {
-    model: config.model.trim(),
+  const modelId = config.model.trim();
+  const payload: Record<string, unknown> = {
+    model: modelId,
     messages,
     temperature: config.temperature,
     top_p: config.topP,
     max_tokens: config.maxTokens,
     stream: enableStream,
   };
+  // 对 gpt-oss / o 系列推理模型默认采用 low 思考强度，避免思考耗尽 max_tokens 导致正文为空
+  if (/gpt-oss|^o[134]-/i.test(modelId)) {
+    payload.reasoning_effort = 'low';
+  }
 
   const req = resolveFetchRequest(targetUrl, config.apiKey.trim(), payload);
 
