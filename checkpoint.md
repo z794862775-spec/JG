@@ -1,22 +1,14 @@
 # Checkpoint
 
 ## 当前状态
-- 已内置完整版 **`Ny-Gemini-1.4.5 档案馆&Sogon&Sigon`** 大预设（完整还原 88 条可勾选小预设，支持搜索/只看已开启/逐条勾选开闭/单条编辑）。
-- 升级了 `parsePresetObject`（优先选取 `character_id=100001` 或条目最多的 `prompt_order`）与 `buildChatMessages`（动态按勾选条目组装提示词）。
-- 顺手优化了推理模型输出：对 `gpt-oss` / `o` 系列默认传 `reasoning_effort: "low"`，并将 `Max Tokens` 上限扩至 `8192`。
-- 已构建、同步安卓工程并推送至 GitHub 触发新版 APK 编译。
+- **酒馆完整化全部完成并推送至 GitHub 编译最新 APK**：
+  - 完整版世界书引擎与细节面板（含主/次关键词 `{{user}}`/`{{char}}` 宏替换、4 种逻辑、蓝/绿灯、`@D` 深度插入、递归扫描、全文展开与导出 JSON）。
+  - Prompt 实时透视弹窗（命中世界书 + 实际发送完整 Prompt + Token 估算）+ 续写/回溯。
+  - 角色卡 V2/V3 多开场白（`alternate_greetings`）与完整细节、多套 API 配置档、高级采样参数、一键整库备份。
 
-## 本次已改/已建文件
-- `src/data/ny-gemini-1.4.5-full.json`
-- `src/data/defaultData.ts`
-- `src/types.ts`
-- `src/utils/pluginParser.ts`
+## 本次已改文件
 - `src/utils/promptBuilder.ts`
-- `src/utils/apiClient.ts`
-- `src/components/PluginsView.tsx`
-- `src/components/SettingsView.tsx`
-- `src/App.tsx`
 - `checkpoint.md`
 
 ## 下一步
-- 等待 GitHub Actions 编译完成下载最新 APK，或在本地 `http://localhost:5173/` 的「故事书 → 预设」中展开并自由勾选 88 条小预设体验。
+- 从 GitHub Actions 下载最新完整版 `app-debug.apk` 安装到手机，导入 `1.png` 角色卡开玩。

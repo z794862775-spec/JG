@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { BookOpen, MessageSquare, Settings, Users } from 'lucide-react';
 import type {
   ApiConfig,
+  ApiProfile,
   CharacterCard,
   ChatMessage,
   ChatSession,
@@ -32,15 +33,20 @@ import {
   getCharMemories,
   getCharState,
 } from './utils/littleWhiteBox';
-import { buildChatMessages } from './utils/promptBuilder';
+import { buildChatMessages, getActiveMessageText, inspectPromptPayload } from './utils/promptBuilder';
 import { createId, dbGet, dbSet } from './utils/storage';
 import ChatView from './components/ChatView';
 import CharactersView from './components/CharactersView';
 import PluginsView from './components/PluginsView';
 import SettingsView from './components/SettingsView';
 import LittleWhiteBoxDrawer from './components/LittleWhiteBoxDrawer';
+import PromptInspectorModal from './components/PromptInspectorModal';
 
 function createInitialSession(char: CharacterCard): ChatSession {
+  const greetings = [
+    char.first_mes || `你好，我是 ${char.name}。`,
+    ...(char.alternate_greetings || []).filter((g) => g.trim()),
+  ];
   return {
     id: createId('sess'),
     characterId: char.id,
@@ -49,7 +55,7 @@ function createInitialSession(char: CharacterCard): ChatSession {
       {
         id: createId('msg'),
         role: 'assistant',
-        swipes: [char.first_mes || `你好，我是 ${char.name}。`],
+        swipes: greetings,
         activeSwipe: 0,
         timestamp: Date.now(),
       },
@@ -63,6 +69,7 @@ export default function App() {
   const [tab, setTab] = useState<MainTab>('chat');
 
   const [apiConfig, setApiConfig] = useState<ApiConfig>(DEFAULT_API_CONFIG);
+  const [apiProfiles, setApiProfiles] = useState<ApiProfile[]>([]);
   const [characters, setCharacters] = useState<CharacterCard[]>([DEFAULT_CHARACTER]);
   const [activeCharId, setActiveCharId] = useState<string>(DEFAULT_CHARACTER.id);
   const [sessions, setSessions] = useState<Record<string, ChatSession>>({});
@@ -73,6 +80,7 @@ export default function App() {
   const [lwbConfig, setLwbConfig] = useState<LittleWhiteBoxConfig>(DEFAULT_LWB_CONFIG);
   const [lwbData, setLwbData] = useState<LittleWhiteBoxData>(EMPTY_LWB_DATA);
   const [lwbOpen, setLwbOpen] = useState(false);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
 
   const [isGenerating, setIsGenerating] = useState(false);
@@ -93,6 +101,7 @@ export default function App() {
         savedRegex,
         savedLwbConfig,
         savedLwbData,
+        savedProfiles,
       ] = await Promise.all([
         dbGet<ApiConfig>('apiConfig', DEFAULT_API_CONFIG),
         dbGet<CharacterCard[]>('characters', [DEFAULT_CHARACTER]),
@@ -104,6 +113,7 @@ export default function App() {
         dbGet<RegexRule[]>('regexRules', DEFAULT_REGEX_RULES),
         dbGet<LittleWhiteBoxConfig>('lwbConfig', DEFAULT_LWB_CONFIG),
         dbGet<LittleWhiteBoxData>('lwbData', EMPTY_LWB_DATA),
+        dbGet<ApiProfile[]>('apiProfiles', []),
       ]);
 
       const validChars = savedChars.length > 0 ? savedChars : [DEFAULT_CHARACTER];
@@ -131,6 +141,7 @@ export default function App() {
       setRegexRules(savedRegex);
       setLwbConfig({ ...DEFAULT_LWB_CONFIG, ...savedLwbConfig });
       setLwbData({ ...EMPTY_LWB_DATA, ...savedLwbData });
+      setApiProfiles(savedProfiles);
       setHydrated(true);
     })();
   }, []);
@@ -185,6 +196,11 @@ export default function App() {
     if (!hydrated) return;
     dbSet('lwbData', lwbData);
   }, [lwbData, hydrated]);
+
+  useEffect(() => {
+    if (!hydrated) return;
+    dbSet('apiProfiles', apiProfiles);
+  }, [apiProfiles, hydrated]);
 
   const activeCharacter =
     characters.find((c) => c.id === activeCharId) || characters[0] || DEFAULT_CHARACTER;
@@ -345,6 +361,72 @@ export default function App() {
     await runAssistantReply(activeCharacter.id, historyBefore, messageId, newSwipeIndex);
   };
 
+  // 继续生成（Continue）：在当前 AI 回复末尾接着往后续写
+  const handleContinue = async (messageId: string) => {
+    const target = activeSession.messages.find((m) => m.id === messageId);
+    if (!target || isGenerating) return;
+
+    const existingText = getActiveMessageText(target);
+    const swipeIndex = target.activeSwipe;
+    const charId = activeCharacter.id;
+
+    setErrorText('');
+    setIsGenerating(true);
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    const baseMessages = buildChatMessages({
+      character: activeCharacter,
+      apiConfig,
+      messages: activeSession.messages,
+      worldBooks,
+      activePreset,
+      regexRules,
+      lwbConfig,
+      memories: getCharMemories(lwbData, charId),
+      roleplayState: getCharState(lwbData, charId),
+    });
+
+    baseMessages.push({
+      role: 'user',
+      content:
+        '请紧接上一条回复的最后一句继续往下自然续写，不要重复已经写过的内容，保持同一人称与文风。',
+    });
+
+    try {
+      await streamChatCompletion({
+        config: apiConfig,
+        messages: baseMessages,
+        signal: controller.signal,
+        onDelta: (_chunk, fullAdded) => {
+          updateSessionMessages(charId, (prev) =>
+            prev.map((m) => {
+              if (m.id !== messageId) return m;
+              const nextSwipes = [...m.swipes];
+              nextSwipes[swipeIndex] = `${existingText}${existingText.endsWith('\n') ? '' : '\n'}${fullAdded}`;
+              return { ...m, swipes: nextSwipes };
+            })
+          );
+        },
+      });
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError') {
+        setErrorText(err instanceof Error ? err.message : '续写失败');
+      }
+    } finally {
+      setIsGenerating(false);
+      abortRef.current = null;
+    }
+  };
+
+  // 从某条消息回溯（截断其后所有楼层）
+  const handleRewindTo = (messageId: string) => {
+    updateSessionMessages(activeCharacter.id, (prev) => {
+      const idx = prev.findIndex((m) => m.id === messageId);
+      return idx >= 0 ? prev.slice(0, idx + 1) : prev;
+    });
+  };
+
   const handleSwipe = (messageId: string, delta: number) => {
     updateSessionMessages(activeCharacter.id, (prev) =>
       prev.map((m) => {
@@ -442,6 +524,56 @@ export default function App() {
     }));
   };
 
+  const handleExportBackup = () => {
+    const payload = {
+      app: 'mobile-tavern',
+      version: 1,
+      exportedAt: Date.now(),
+      characters,
+      activeCharId,
+      sessions,
+      worldBooks,
+      presets,
+      activePresetId,
+      regexRules,
+      lwbConfig,
+      lwbData,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `mobile-tavern-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleImportBackup = async (file: File) => {
+    const raw = JSON.parse(await file.text()) as Record<string, unknown>;
+    if (raw.app !== 'mobile-tavern') {
+      throw new Error('不是有效的暗夜酒馆整库备份文件');
+    }
+    if (Array.isArray(raw.characters) && raw.characters.length > 0) {
+      setCharacters(raw.characters as CharacterCard[]);
+    }
+    if (typeof raw.activeCharId === 'string') setActiveCharId(raw.activeCharId);
+    if (raw.sessions && typeof raw.sessions === 'object') {
+      setSessions(raw.sessions as Record<string, ChatSession>);
+    }
+    if (Array.isArray(raw.worldBooks)) setWorldBooks(raw.worldBooks as WorldBook[]);
+    if (Array.isArray(raw.presets) && raw.presets.length > 0) {
+      setPresets(raw.presets as PresetConfig[]);
+    }
+    if (typeof raw.activePresetId === 'string') setActivePresetId(raw.activePresetId);
+    if (Array.isArray(raw.regexRules)) setRegexRules(raw.regexRules as RegexRule[]);
+    if (raw.lwbConfig && typeof raw.lwbConfig === 'object') {
+      setLwbConfig({ ...DEFAULT_LWB_CONFIG, ...(raw.lwbConfig as LittleWhiteBoxConfig) });
+    }
+    if (raw.lwbData && typeof raw.lwbData === 'object') {
+      setLwbData({ ...EMPTY_LWB_DATA, ...(raw.lwbData as LittleWhiteBoxData) });
+    }
+  };
+
   const handleNewChat = () => {
     setSessions((prev) => ({
       ...prev,
@@ -492,12 +624,15 @@ export default function App() {
             onSendMessage={handleSendMessage}
             onStopGenerating={() => abortRef.current?.abort()}
             onRegenerate={handleRegenerate}
+            onContinue={handleContinue}
+            onRewindTo={handleRewindTo}
             onSwipe={handleSwipe}
             onEditMessage={handleEditMessage}
             onDeleteMessage={handleDeleteMessage}
             onNewChat={handleNewChat}
             onOpenSettings={() => setTab('settings')}
             onOpenLittleWhiteBox={() => setLwbOpen(true)}
+            onOpenPromptInspector={() => setInspectorOpen(true)}
             lwbBadgeText={
               getCharMemories(lwbData, activeCharacter.id).length > 0
                 ? `${getCharMemories(lwbData, activeCharacter.id).length}记`
@@ -542,8 +677,36 @@ export default function App() {
           />
         )}
 
-        {tab === 'settings' && <SettingsView config={apiConfig} onChange={setApiConfig} />}
+        {tab === 'settings' && (
+          <SettingsView
+            config={apiConfig}
+            profiles={apiProfiles}
+            onChange={setApiConfig}
+            onChangeProfiles={setApiProfiles}
+            onExportBackup={handleExportBackup}
+            onImportBackup={handleImportBackup}
+          />
+        )}
       </main>
+
+      {inspectorOpen && (
+        <PromptInspectorModal
+          inspection={inspectPromptPayload({
+            character: activeCharacter,
+            apiConfig,
+            messages: activeSession.messages,
+            worldBooks,
+            activePreset,
+            regexRules,
+            lwbConfig,
+            memories: getCharMemories(lwbData, activeCharacter.id),
+            roleplayState: getCharState(lwbData, activeCharacter.id),
+          })}
+          modelName={apiConfig.model}
+          presetName={activePreset?.name || '默认预设'}
+          onClose={() => setInspectorOpen(false)}
+        />
+      )}
 
       {lwbOpen && (
         <LittleWhiteBoxDrawer

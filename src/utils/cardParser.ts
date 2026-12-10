@@ -1,5 +1,6 @@
 import type { CharacterCard, WorldBook, WorldBookEntry } from '../types';
 import { createId } from './storage';
+import { normalizeWorldBookEntry } from './pluginParser';
 
 export interface ParsedCardResult {
   character: CharacterCard;
@@ -113,25 +114,8 @@ function parseEmbeddedBook(rawBook: unknown, charName: string): WorldBook | unde
 
   const entries: WorldBookEntry[] = entryList
     .filter((e) => e && typeof e === 'object' && typeof e.content === 'string')
-    .map((e, idx) => {
-      const keysRaw = e.keys ?? e.key ?? [];
-      const keys = Array.isArray(keysRaw)
-        ? keysRaw.map(String).filter(Boolean)
-        : typeof keysRaw === 'string'
-          ? keysRaw.split(',').map((s) => s.trim()).filter(Boolean)
-          : [];
-      return {
-        id: createId('wb_entry'),
-        title: String(e.comment || e.name || keys[0] || `条目 ${idx + 1}`),
-        keys,
-        content: String(e.content || ''),
-        enabled: e.enabled !== undefined ? Boolean(e.enabled) : !Boolean(e.disable),
-        constant: Boolean(e.constant),
-        position:
-          e.position === 'before_char' || e.position === 0 ? 'before_char' : 'after_char',
-        order: Number(e.insertion_order ?? e.order ?? 100),
-      };
-    });
+    .map((e, idx) => normalizeWorldBookEntry(e, idx))
+    .filter((e) => e.content.trim().length > 0);
 
   if (entries.length === 0) return undefined;
 
@@ -141,6 +125,7 @@ function parseEmbeddedBook(rawBook: unknown, charName: string): WorldBook | unde
     description: String(bookObj.description || '随角色卡自动导入'),
     enabled: true,
     scanDepth: Number(bookObj.scan_depth ?? 4),
+    recursiveScanning: Boolean(bookObj.recursive_scanning),
     entries,
   };
 }
@@ -155,6 +140,10 @@ function normalizeCharacterJson(raw: Record<string, unknown>, avatar: string): P
   const name = String(d.name || '未命名角色').trim();
   const embeddedBook = parseEmbeddedBook(d.character_book, name);
 
+  const altGreetings = Array.isArray(d.alternate_greetings)
+    ? d.alternate_greetings.map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
+
   const character: CharacterCard = {
     id: createId('char'),
     name,
@@ -163,6 +152,7 @@ function normalizeCharacterJson(raw: Record<string, unknown>, avatar: string): P
     personality: String(d.personality || ''),
     scenario: String(d.scenario || ''),
     first_mes: String(d.first_mes || `你好，我是 ${name}。`),
+    alternate_greetings: altGreetings,
     mes_example: String(d.mes_example || ''),
     system_prompt: String(d.system_prompt || ''),
     creator_notes: String(d.creator_notes || ''),
@@ -172,6 +162,30 @@ function normalizeCharacterJson(raw: Record<string, unknown>, avatar: string): P
   };
 
   return { character, embeddedBook };
+}
+
+// 导出为 SillyTavern Character Card V2 标准 JSON
+export function exportCharacterToJson(char: CharacterCard): string {
+  return JSON.stringify(
+    {
+      spec: 'chara_card_v2',
+      spec_version: '2.0',
+      data: {
+        name: char.name,
+        description: char.description,
+        personality: char.personality,
+        scenario: char.scenario,
+        first_mes: char.first_mes,
+        alternate_greetings: char.alternate_greetings || [],
+        mes_example: char.mes_example,
+        system_prompt: char.system_prompt,
+        creator_notes: char.creator_notes,
+        tags: char.tags,
+      },
+    },
+    null,
+    2
+  );
 }
 
 export async function parseCharacterFile(file: File): Promise<ParsedCardResult> {

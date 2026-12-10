@@ -5,20 +5,40 @@ export interface ApiConfig {
   temperature: number;
   topP: number;
   maxTokens: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
   stream: boolean;
   userName: string;
   userPersona: string;
 }
 
+export interface ApiProfile {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+}
+
+export type WorldBookPosition = 'before_char' | 'after_char' | 'at_depth';
+export type WorldBookSelectiveLogic = 'and_any' | 'not_all' | 'not_any' | 'and_all';
+
 export interface WorldBookEntry {
   id: string;
   title: string;
   keys: string[];
+  secondaryKeys?: string[]; // 次要关键词
+  selectiveLogic?: WorldBookSelectiveLogic; // 次要词逻辑
   content: string;
   enabled: boolean;
-  constant: boolean; // 常驻条目（无需关键词触发）
-  position: 'before_char' | 'after_char';
-  order: number;
+  constant: boolean; // 蓝灯：常驻条目（无需关键词触发）
+  position: WorldBookPosition; // 角色前 / 角色后 / 按深度 @D 插入
+  depth?: number; // @D 插入深度（默认 4）
+  role?: 'system' | 'user' | 'assistant'; // 按深度插入时的消息角色
+  order: number; // 插入顺序权重
+  probability?: number; // 触发概率 0-100（默认 100）
+  caseSensitive?: boolean; // 是否区分大小写
+  excludeRecursion?: boolean; // 是否排除递归扫描
 }
 
 export interface WorldBook {
@@ -27,7 +47,17 @@ export interface WorldBook {
   description?: string;
   enabled: boolean;
   scanDepth: number; // 扫描最近 N 条消息
+  recursiveScanning?: boolean; // 是否启用递归扫描
+  boundCharacterId?: string; // 绑定特定角色 ID（空则全局生效）
   entries: WorldBookEntry[];
+}
+
+export interface TriggeredWorldEntry {
+  bookId: string;
+  bookName: string;
+  entry: WorldBookEntry;
+  matchedKeys: string[];
+  viaRecursion: boolean;
 }
 
 export interface PresetPromptEntry {
@@ -69,6 +99,7 @@ export interface CharacterCard {
   personality: string;
   scenario: string;
   first_mes: string;
+  alternate_greetings?: string[]; // 多开场白（第一楼可直接左右 Swipe 切换）
   mes_example: string;
   system_prompt: string;
   creator_notes: string;

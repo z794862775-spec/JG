@@ -7,7 +7,9 @@ import type {
   PresetConfig,
   RegexRule,
   RoleplayState,
+  TriggeredWorldEntry,
   WorldBook,
+  WorldBookEntry,
 } from '../types';
 import type { OpenAIMessage } from './apiClient';
 import { stripLwbStateTags } from './littleWhiteBox';
@@ -24,45 +26,166 @@ export function getActiveMessageText(msg: ChatMessage): string {
   return msg.swipes[msg.activeSwipe] ?? msg.swipes[0] ?? '';
 }
 
-// 匹配已启用的世界书条目
+// 估算文本 Token 数（中文约 1.5 token/字，英文约 0.28 token/字符）
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let cjk = 0;
+  let other = 0;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x4e00 && code <= 0x9fff) cjk++;
+    else other++;
+  }
+  return Math.ceil(cjk * 1.5 + other * 0.28);
+}
+
+function matchKey(text: string, key: string, caseSensitive: boolean): boolean {
+  const k = key.trim();
+  if (!k) return false;
+  if (caseSensitive) return text.includes(k);
+  return text.toLowerCase().includes(k.toLowerCase());
+}
+
+function evaluateEntryMatch(
+  entry: WorldBookEntry,
+  haystack: string,
+  charName: string,
+  userName: string
+): { matched: boolean; matchedKeys: string[] } {
+  if (entry.constant) {
+    return { matched: true, matchedKeys: ['常驻(蓝灯)'] };
+  }
+  const cs = Boolean(entry.caseSensitive);
+  const expand = (k: string) => replaceMacros(k, charName, userName);
+  const primaryMatched = entry.keys
+    .map(expand)
+    .filter((k) => matchKey(haystack, k, cs));
+  if (primaryMatched.length === 0) {
+    return { matched: false, matchedKeys: [] };
+  }
+
+  const secondary = (entry.secondaryKeys || []).map(expand).filter((k) => k.trim());
+  if (secondary.length === 0) {
+    return { matched: true, matchedKeys: primaryMatched };
+  }
+
+  const secHits = secondary.filter((k) => matchKey(haystack, k, cs));
+  const logic = entry.selectiveLogic || 'and_any';
+  let secOk = true;
+  if (logic === 'and_any') secOk = secHits.length > 0;
+  else if (logic === 'and_all') secOk = secHits.length === secondary.length;
+  else if (logic === 'not_any') secOk = secHits.length === 0;
+  else if (logic === 'not_all') secOk = secHits.length < secondary.length;
+
+  return {
+    matched: secOk,
+    matchedKeys: secOk ? [...primaryMatched, ...secHits] : [],
+  };
+}
+
+// 匹配已启用的世界书条目（支持主次关键词宏替换与逻辑、概率、递归扫描、@D 深度插入与角色绑定）
 export function collectTriggeredWorldEntries(
   worldBooks: WorldBook[],
-  messages: ChatMessage[]
-): { beforeChar: string[]; afterChar: string[] } {
-  const beforeList: { order: number; content: string }[] = [];
-  const afterList: { order: number; content: string }[] = [];
+  messages: ChatMessage[],
+  characterId?: string,
+  ignoreProbability = false,
+  charName = '',
+  userName = '旅人'
+): {
+  beforeChar: string[];
+  afterChar: string[];
+  atDepth: { depth: number; order: number; role: 'system' | 'user' | 'assistant'; content: string }[];
+  triggeredDetails: TriggeredWorldEntry[];
+} {
+  const triggeredDetails: TriggeredWorldEntry[] = [];
+  const triggeredIds = new Set<string>();
 
   for (const book of worldBooks) {
     if (!book.enabled) continue;
-    const scanDepth = Math.max(1, book.scanDepth || 4);
-    const recentText = messages
-      .slice(-scanDepth)
-      .map((m) => getActiveMessageText(m))
-      .join('\n')
-      .toLowerCase();
+    if (book.boundCharacterId && characterId && book.boundCharacterId !== characterId) continue;
 
+    const scanDepth = Math.max(1, book.scanDepth || 4);
+    const baseText = messages
+      .slice(-scanDepth)
+      .map((m) => replaceMacros(stripLwbStateTags(getActiveMessageText(m)), charName, userName))
+      .join('\n');
+
+    // 第一轮扫描对话文本
+    let recursionBuffer = '';
     for (const entry of book.entries) {
       if (!entry.enabled || !entry.content.trim()) continue;
-      const triggered =
-        entry.constant ||
-        entry.keys.some((k) => k.trim() && recentText.includes(k.trim().toLowerCase()));
-      if (!triggered) continue;
+      const { matched, matchedKeys } = evaluateEntryMatch(entry, baseText, charName, userName);
+      if (!matched) continue;
+      const prob = entry.probability ?? 100;
+      if (!ignoreProbability && prob < 100 && Math.random() * 100 > prob) continue;
 
-      const item = { order: entry.order, content: entry.content.trim() };
-      if (entry.position === 'before_char') {
-        beforeList.push(item);
-      } else {
-        afterList.push(item);
+      triggeredIds.add(entry.id);
+      triggeredDetails.push({
+        bookId: book.id,
+        bookName: book.name,
+        entry,
+        matchedKeys,
+        viaRecursion: false,
+      });
+      if (!entry.excludeRecursion) {
+        recursionBuffer += `\n${replaceMacros(entry.content, charName, userName)}`;
+      }
+    }
+
+    // 递归扫描（最多 2 轮，让命中的世界书条目可继续触发其他关联条目）
+    if (book.recursiveScanning && recursionBuffer.trim()) {
+      for (let step = 0; step < 2; step++) {
+        let added = '';
+        for (const entry of book.entries) {
+          if (!entry.enabled || !entry.content.trim() || triggeredIds.has(entry.id)) continue;
+          if (entry.excludeRecursion) continue;
+          const { matched, matchedKeys } = evaluateEntryMatch(
+            entry,
+            recursionBuffer,
+            charName,
+            userName
+          );
+          if (!matched) continue;
+          const prob = entry.probability ?? 100;
+          if (!ignoreProbability && prob < 100 && Math.random() * 100 > prob) continue;
+
+          triggeredIds.add(entry.id);
+          triggeredDetails.push({
+            bookId: book.id,
+            bookName: book.name,
+            entry,
+            matchedKeys,
+            viaRecursion: true,
+          });
+          added += `\n${entry.content}`;
+        }
+        if (!added) break;
+        recursionBuffer += added;
       }
     }
   }
 
-  beforeList.sort((a, b) => a.order - b.order);
-  afterList.sort((a, b) => a.order - b.order);
+  const beforeList = triggeredDetails
+    .filter((d) => d.entry.position === 'before_char')
+    .sort((a, b) => a.entry.order - b.entry.order);
+  const afterList = triggeredDetails
+    .filter((d) => d.entry.position === 'after_char')
+    .sort((a, b) => a.entry.order - b.entry.order);
+  const depthList = triggeredDetails
+    .filter((d) => d.entry.position === 'at_depth')
+    .sort((a, b) => a.entry.order - b.entry.order)
+    .map((d) => ({
+      depth: d.entry.depth ?? 4,
+      order: d.entry.order,
+      role: d.entry.role || 'system',
+      content: d.entry.content.trim(),
+    }));
 
   return {
-    beforeChar: beforeList.map((i) => i.content),
-    afterChar: afterList.map((i) => i.content),
+    beforeChar: beforeList.map((d) => d.entry.content.trim()),
+    afterChar: afterList.map((d) => d.entry.content.trim()),
+    atDepth: depthList,
+    triggeredDetails,
   };
 }
 
@@ -111,7 +234,14 @@ export function buildChatMessages(params: {
   const userName = apiConfig.userName || '旅人';
   const macro = (t: string) => replaceMacros(t, charName, userName);
 
-  const triggered = collectTriggeredWorldEntries(worldBooks, messages);
+  const triggered = collectTriggeredWorldEntries(
+    worldBooks,
+    messages,
+    character.id,
+    false,
+    charName,
+    userName
+  );
   const systemParts: string[] = [];
 
   const hasPresetEntries = Boolean(activePreset?.entries && activePreset.entries.length > 0);
@@ -206,15 +336,27 @@ export function buildChatMessages(params: {
     { role: 'system', content: systemParts.join('\n\n---\n\n') },
   ];
 
-  // 取最近 30 条历史对话，避免超出 token 预算
+  // 取最近 30 条历史对话，并按 @D 深度插入世界书条目
   const history = messages.slice(-30);
+  const historyMsgs: OpenAIMessage[] = [];
   for (const m of history) {
     const raw = stripLwbStateTags(getActiveMessageText(m));
     const processed = applyRegexRules(macro(raw), regexRules, 'prompt');
     if (processed.trim()) {
-      result.push({ role: m.role, content: processed });
+      historyMsgs.push({ role: m.role, content: processed });
     }
   }
+
+  // 按 depth 从后往前插入 @D 世界书条目
+  for (const dItem of triggered.atDepth) {
+    const insertIdx = Math.max(0, historyMsgs.length - Math.max(0, dItem.depth));
+    historyMsgs.splice(insertIdx, 0, {
+      role: dItem.role,
+      content: macro(dItem.content),
+    });
+  }
+
+  result.push(...historyMsgs);
 
   const postParts: string[] = [];
   if (hasPresetEntries) {
@@ -238,4 +380,43 @@ export function buildChatMessages(params: {
   }
 
   return result;
+}
+
+export interface PromptInspectionResult {
+  messages: OpenAIMessage[];
+  triggeredWorldEntries: TriggeredWorldEntry[];
+  totalTokens: number;
+  messageTokens: number[];
+}
+
+// 供「Prompt 实时透视」弹窗调用：查看实际发送的消息数组、命中的世界书及 Token 估算
+export function inspectPromptPayload(params: {
+  character: CharacterCard;
+  apiConfig: ApiConfig;
+  messages: ChatMessage[];
+  worldBooks?: WorldBook[];
+  activePreset?: PresetConfig;
+  regexRules?: RegexRule[];
+  lwbConfig?: LittleWhiteBoxConfig;
+  memories?: MemoryItem[];
+  roleplayState?: RoleplayState;
+}): PromptInspectionResult {
+  const triggered = collectTriggeredWorldEntries(
+    params.worldBooks || [],
+    params.messages,
+    params.character.id,
+    true,
+    params.character.name,
+    params.apiConfig.userName || '旅人'
+  );
+  const built = buildChatMessages(params);
+  const messageTokens = built.map((m) => estimateTokens(m.content));
+  const totalTokens = messageTokens.reduce((a, b) => a + b, 0);
+
+  return {
+    messages: built,
+    triggeredWorldEntries: triggered.triggeredDetails,
+    totalTokens,
+    messageTokens,
+  };
 }

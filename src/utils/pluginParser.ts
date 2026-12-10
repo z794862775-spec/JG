@@ -4,8 +4,128 @@ import type {
   RegexRule,
   WorldBook,
   WorldBookEntry,
+  WorldBookPosition,
+  WorldBookSelectiveLogic,
 } from '../types';
 import { createId } from './storage';
+
+function parseKeyList(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.map((s) => String(s).trim()).filter(Boolean);
+  }
+  if (typeof raw === 'string') {
+    return raw
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function parsePosition(pos: unknown): WorldBookPosition {
+  if (pos === 'before_char' || pos === 0) return 'before_char';
+  if (pos === 'at_depth' || pos === 4) return 'at_depth';
+  return 'after_char';
+}
+
+function parseSelectiveLogic(val: unknown): WorldBookSelectiveLogic {
+  if (val === 'not_all' || val === 1) return 'not_all';
+  if (val === 'not_any' || val === 2) return 'not_any';
+  if (val === 'and_all' || val === 3) return 'and_all';
+  return 'and_any';
+}
+
+function parseEntryRole(val: unknown): 'system' | 'user' | 'assistant' {
+  if (val === 'user' || val === 1) return 'user';
+  if (val === 'assistant' || val === 2) return 'assistant';
+  return 'system';
+}
+
+// 统一解析单条 SillyTavern / 类脑世界书条目（保留全部专业字段）
+export function normalizeWorldBookEntry(
+  e: Record<string, unknown>,
+  idx: number
+): WorldBookEntry {
+  const keys = parseKeyList(e.keys ?? e.key);
+  const secondaryKeys = parseKeyList(e.secondary_keys ?? e.keysecondary);
+  const enabled =
+    e.enabled !== undefined
+      ? Boolean(e.enabled)
+      : e.disable !== undefined
+        ? !Boolean(e.disable)
+        : true;
+  const probRaw = e.probability !== undefined ? Number(e.probability) : 100;
+  const probability = Number.isFinite(probRaw) ? Math.max(0, Math.min(100, probRaw)) : 100;
+  const depthRaw = e.depth !== undefined ? Number(e.depth) : 4;
+  const depth = Number.isFinite(depthRaw) ? Math.max(0, Math.min(50, depthRaw)) : 4;
+
+  return {
+    id: createId('wb_entry'),
+    title: String(e.comment || e.name || keys[0] || `条目 ${idx + 1}`),
+    keys,
+    secondaryKeys,
+    selectiveLogic: parseSelectiveLogic(e.selectiveLogic),
+    content: String(e.content || ''),
+    enabled,
+    constant: Boolean(e.constant),
+    position: parsePosition(e.position),
+    depth,
+    role: parseEntryRole(e.role),
+    order: Number(e.insertion_order ?? e.order ?? 100),
+    probability,
+    caseSensitive: Boolean(e.case_sensitive ?? e.caseSensitive),
+    excludeRecursion: Boolean(e.excludeRecursion),
+  };
+}
+
+// 导出为 SillyTavern 标准 World Info JSON
+export function exportWorldBookToJson(book: WorldBook): string {
+  const entriesObj: Record<string, unknown> = {};
+  book.entries.forEach((e, idx) => {
+    const posNum = e.position === 'before_char' ? 0 : e.position === 'at_depth' ? 4 : 1;
+    const logicNum =
+      e.selectiveLogic === 'not_all'
+        ? 1
+        : e.selectiveLogic === 'not_any'
+          ? 2
+          : e.selectiveLogic === 'and_all'
+            ? 3
+            : 0;
+    const roleNum = e.role === 'user' ? 1 : e.role === 'assistant' ? 2 : 0;
+
+    entriesObj[String(idx)] = {
+      uid: idx,
+      key: e.keys,
+      keysecondary: e.secondaryKeys || [],
+      comment: e.title,
+      content: e.content,
+      constant: e.constant,
+      selective: (e.secondaryKeys?.length || 0) > 0,
+      selectiveLogic: logicNum,
+      order: e.order,
+      position: posNum,
+      disable: !e.enabled,
+      depth: e.depth ?? 4,
+      role: roleNum,
+      probability: e.probability ?? 100,
+      useProbability: true,
+      caseSensitive: Boolean(e.caseSensitive),
+      excludeRecursion: Boolean(e.excludeRecursion),
+    };
+  });
+
+  return JSON.stringify(
+    {
+      name: book.name,
+      description: book.description || '',
+      scan_depth: book.scanDepth,
+      recursive_scanning: Boolean(book.recursiveScanning),
+      entries: entriesObj,
+    },
+    null,
+    2
+  );
+}
 
 // 导入酒馆 / 类脑世界书 JSON
 export async function parseWorldBookFile(file: File): Promise<WorldBook> {
@@ -25,37 +145,7 @@ export async function parseWorldBookFile(file: File): Promise<WorldBook> {
 
   const entries: WorldBookEntry[] = entryList
     .filter((e) => e && typeof e === 'object')
-    .map((e, idx) => {
-      const keysRaw = e.keys ?? e.key ?? [];
-      const keys = Array.isArray(keysRaw)
-        ? keysRaw.map(String).filter(Boolean)
-        : typeof keysRaw === 'string'
-          ? keysRaw
-              .split(/[,，]/)
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [];
-
-      const enabled =
-        e.enabled !== undefined
-          ? Boolean(e.enabled)
-          : e.disable !== undefined
-            ? !Boolean(e.disable)
-            : true;
-
-      return {
-        id: createId('wb_entry'),
-        title: String(e.comment || e.name || keys[0] || `条目 ${idx + 1}`),
-        keys,
-        content: String(e.content || ''),
-        enabled,
-        constant: Boolean(e.constant),
-        position: (e.position === 'before_char' || e.position === 0
-          ? 'before_char'
-          : 'after_char') as 'before_char' | 'after_char',
-        order: Number(e.insertion_order ?? e.order ?? 100),
-      };
-    })
+    .map((e, idx) => normalizeWorldBookEntry(e, idx))
     .filter((e) => e.content.trim().length > 0);
 
   if (entries.length === 0) {
@@ -69,6 +159,7 @@ export async function parseWorldBookFile(file: File): Promise<WorldBook> {
     description: String(raw.description || `从 ${file.name} 导入`),
     enabled: true,
     scanDepth: Number(raw.scan_depth ?? 4),
+    recursiveScanning: Boolean(raw.recursive_scanning),
     entries,
   };
 }

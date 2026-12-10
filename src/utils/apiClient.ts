@@ -83,6 +83,12 @@ export async function streamChatCompletion(params: {
     max_tokens: config.maxTokens,
     stream: enableStream,
   };
+  if (config.frequencyPenalty) {
+    payload.frequency_penalty = config.frequencyPenalty;
+  }
+  if (config.presencePenalty) {
+    payload.presence_penalty = config.presencePenalty;
+  }
   // 对 gpt-oss / o 系列推理模型默认采用 low 思考强度，避免思考耗尽 max_tokens 导致正文为空
   if (/gpt-oss|^o[134]-/i.test(modelId)) {
     payload.reasoning_effort = 'low';

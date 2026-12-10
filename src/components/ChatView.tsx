@@ -5,6 +5,9 @@ import {
   ChevronLeft,
   ChevronRight,
   Edit3,
+  Eye,
+  FastForward,
+  History,
   PlusCircle,
   RefreshCw,
   Send,
@@ -29,12 +32,15 @@ interface ChatViewProps {
   onSendMessage: (text: string) => void;
   onStopGenerating: () => void;
   onRegenerate: (messageId: string) => void;
+  onContinue: (messageId: string) => void;
+  onRewindTo: (messageId: string) => void;
   onSwipe: (messageId: string, delta: number) => void;
   onEditMessage: (messageId: string, newText: string) => void;
   onDeleteMessage: (messageId: string) => void;
   onNewChat: () => void;
   onOpenSettings: () => void;
   onOpenLittleWhiteBox: () => void;
+  onOpenPromptInspector: () => void;
   lwbBadgeText?: string;
   ttsEnabled?: boolean;
   ttsRate?: number;
@@ -69,12 +75,15 @@ export default function ChatView({
   onSendMessage,
   onStopGenerating,
   onRegenerate,
+  onContinue,
+  onRewindTo,
   onSwipe,
   onEditMessage,
   onDeleteMessage,
   onNewChat,
   onOpenSettings,
   onOpenLittleWhiteBox,
+  onOpenPromptInspector,
   lwbBadgeText,
   ttsEnabled = true,
   ttsRate = 1.0,
@@ -128,6 +137,14 @@ export default function ChatView({
             onClick={onOpenLittleWhiteBox}
           >
             <Sparkles size={14} /> 小白X{lwbBadgeText ? ` · ${lwbBadgeText}` : ''}
+          </button>
+          <button
+            className="icon-btn"
+            aria-label="Prompt 实时透视"
+            title="查看当前 Prompt 与命中世界书"
+            onClick={onOpenPromptInspector}
+          >
+            <Eye size={17} />
           </button>
           <button
             className="icon-btn"
@@ -241,6 +258,16 @@ export default function ChatView({
                         {speakingMsgId === msg.id ? '停止' : '朗读'}
                       </button>
                     )}
+                    {isLastAssistant && (
+                      <button
+                        className="mini-btn"
+                        disabled={isGenerating}
+                        title="在当前内容末尾继续往下续写"
+                        onClick={() => onContinue(msg.id)}
+                      >
+                        <FastForward size={13} /> 续写
+                      </button>
+                    )}
                     {isLastAssistant && idx > 0 && (
                       <button
                         className="mini-btn"
@@ -248,6 +275,20 @@ export default function ChatView({
                         onClick={() => onRegenerate(msg.id)}
                       >
                         <RefreshCw size={13} /> 重生成
+                      </button>
+                    )}
+                    {idx < messages.length - 1 && (
+                      <button
+                        className="mini-btn"
+                        disabled={isGenerating}
+                        title="保留到这条消息，删除之后的楼层"
+                        onClick={() => {
+                          if (window.confirm('确定回溯到这条消息（删除其后的所有回复）？')) {
+                            onRewindTo(msg.id);
+                          }
+                        }}
+                      >
+                        <History size={13} />
                       </button>
                     )}
                     <button

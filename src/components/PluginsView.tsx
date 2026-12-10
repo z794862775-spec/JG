@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Download,
   Edit3,
   Plus,
   Sparkles,
@@ -17,11 +18,35 @@ import type {
   RegexRule,
   WorldBook,
   WorldBookEntry,
+  WorldBookSelectiveLogic,
 } from '../types';
-import { parsePresetFile, parseRegexFile, parseWorldBookFile } from '../utils/pluginParser';
+import {
+  exportWorldBookToJson,
+  parsePresetFile,
+  parseRegexFile,
+  parseWorldBookFile,
+} from '../utils/pluginParser';
+import { estimateTokens } from '../utils/promptBuilder';
 import { createId } from '../utils/storage';
 
 type PluginSubTab = 'worldbooks' | 'presets' | 'regex';
+type WbFilter = 'all' | 'constant' | 'keyword' | 'disabled';
+
+const LOGIC_LABELS: Record<WorldBookSelectiveLogic, string> = {
+  and_any: 'AND 任一',
+  and_all: 'AND 全部',
+  not_any: 'NOT 任一',
+  not_all: 'NOT 全部',
+};
+
+function formatPositionBadge(entry: WorldBookEntry): string {
+  if (entry.position === 'before_char') return '角色前';
+  if (entry.position === 'at_depth') {
+    const r = entry.role === 'user' ? 'usr' : entry.role === 'assistant' ? 'ast' : 'sys';
+    return `@D${entry.depth ?? 4} ${r}`;
+  }
+  return '角色后';
+}
 
 interface PluginsViewProps {
   worldBooks: WorldBook[];
@@ -54,7 +79,11 @@ export default function PluginsView({
     bookId: string;
     entry: WorldBookEntry;
     keysText: string;
+    secondaryKeysText: string;
   } | null>(null);
+  const [wbSearch, setWbSearch] = useState('');
+  const [wbFilter, setWbFilter] = useState<WbFilter>('all');
+  const [expandedEntryIds, setExpandedEntryIds] = useState<Record<string, boolean>>({});
   const [editingPreset, setEditingPreset] = useState<PresetConfig | null>(null);
   const [editingPresetEntry, setEditingPresetEntry] = useState<{
     presetId: string;
@@ -104,10 +133,15 @@ export default function PluginsView({
       .split(/[,，]/)
       .map((k) => k.trim())
       .filter(Boolean);
+    const secondaryKeys = editingEntry.secondaryKeysText
+      .split(/[,，]/)
+      .map((k) => k.trim())
+      .filter(Boolean);
     const updatedEntry: WorldBookEntry = {
       ...editingEntry.entry,
       title: editingEntry.entry.title.trim() || keys[0] || '未命名条目',
       keys,
+      secondaryKeys,
     };
 
     onChangeWorldBooks(
@@ -123,6 +157,18 @@ export default function PluginsView({
       })
     );
     setEditingEntry(null);
+  };
+
+  const handleExportWorldBook = (book: WorldBook) => {
+    const json = exportWorldBookToJson(book);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${book.name.replace(/[\\/:*?"<>|]/g, '_')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showMsg(true, `已导出世界书「${book.name}」为标准酒馆 JSON`);
   };
 
   // ===== 预设操作 =====
@@ -324,11 +370,38 @@ export default function PluginsView({
           </div>
         )}
 
-        {/* ===== 1. 故事书面板 ===== */}
+        {/* ===== 1. 故事书面板（完整版酒馆世界书） ===== */}
         {subTab === 'worldbooks' && (
           <>
             {worldBooks.map((book) => {
               const expanded = expandedBookId === book.id;
+              const constantCount = book.entries.filter((e) => e.enabled && e.constant).length;
+              const keywordCount = book.entries.filter((e) => e.enabled && !e.constant).length;
+              const totalTokens = book.entries
+                .filter((e) => e.enabled)
+                .reduce((acc, e) => acc + estimateTokens(e.content), 0);
+
+              const filteredEntries = expanded
+                ? book.entries
+                    .filter((e) => {
+                      if (wbFilter === 'constant' && !(e.enabled && e.constant)) return false;
+                      if (wbFilter === 'keyword' && !(e.enabled && !e.constant)) return false;
+                      if (wbFilter === 'disabled' && e.enabled) return false;
+                      if (wbSearch.trim()) {
+                        const q = wbSearch.trim().toLowerCase();
+                        return (
+                          e.title.toLowerCase().includes(q) ||
+                          e.content.toLowerCase().includes(q) ||
+                          e.keys.some((k) => k.toLowerCase().includes(q)) ||
+                          (e.secondaryKeys || []).some((k) => k.toLowerCase().includes(q))
+                        );
+                      }
+                      return true;
+                    })
+                    .slice()
+                    .sort((a, b) => a.order - b.order)
+                : [];
+
               return (
                 <div key={book.id} className={`card ${book.enabled ? 'card-active' : ''}`}>
                   <div
@@ -343,12 +416,14 @@ export default function PluginsView({
                       style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}
                       onClick={() => setExpandedBookId(expanded ? '' : book.id)}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <strong style={{ fontSize: 14, color: '#f2e8d8' }}>{book.name}</strong>
                         <span className="tag">{book.entries.length} 条</span>
+                        <span className="tag">~{totalTokens} tok</span>
                       </div>
-                      <div style={{ fontSize: 12, color: '#867663', marginTop: 3 }}>
-                        扫描深度：最近 {book.scanDepth} 条消息
+                      <div style={{ fontSize: 11, color: '#867663', marginTop: 4 }}>
+                        🔵 常驻 {constantCount} · 🟢 关键词 {keywordCount} · 扫描 {book.scanDepth} 层
+                        {book.recursiveScanning ? ' · 递归开' : ''}
                       </div>
                     </div>
 
@@ -378,37 +453,111 @@ export default function PluginsView({
 
                   {expanded && (
                     <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border-subtle)' }}>
+                      {/* 整本世界书参数条 */}
                       <div
                         style={{
                           display: 'flex',
+                          flexWrap: 'wrap',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          marginBottom: 10,
+                          padding: '8px 10px',
+                          borderRadius: 9,
+                          background: 'var(--bg-deep)',
+                          fontSize: 12,
+                          color: '#bba992',
+                        }}
+                      >
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                          <span>扫描深度</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={30}
+                            className="input"
+                            style={{ width: 54, padding: '3px 6px', fontSize: 12, textAlign: 'center' }}
+                            value={book.scanDepth}
+                            onChange={(e) =>
+                              onChangeWorldBooks(
+                                worldBooks.map((b) =>
+                                  b.id === book.id
+                                    ? { ...b, scanDepth: Math.max(1, Number(e.target.value) || 4) }
+                                    : b
+                                )
+                              )
+                            }
+                          />
+                        </label>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(book.recursiveScanning)}
+                            style={{ accentColor: '#d6b278' }}
+                            onChange={(e) =>
+                              onChangeWorldBooks(
+                                worldBooks.map((b) =>
+                                  b.id === book.id
+                                    ? { ...b, recursiveScanning: e.target.checked }
+                                    : b
+                                )
+                              )
+                            }
+                          />
+                          <span>递归扫描</span>
+                        </label>
+                      </div>
+
+                      {/* 操作按钮行 */}
+                      <div
+                        style={{
+                          display: 'flex',
+                          flexWrap: 'wrap',
                           justifyContent: 'space-between',
                           alignItems: 'center',
                           marginBottom: 10,
-                          gap: 8,
+                          gap: 6,
                         }}
                       >
-                        <button
-                          className="btn"
-                          style={{ padding: '5px 10px', fontSize: 12 }}
-                          onClick={() =>
-                            setEditingEntry({
-                              bookId: book.id,
-                              entry: {
-                                id: createId('wb_entry'),
-                                title: '',
-                                keys: [],
-                                content: '',
-                                enabled: true,
-                                constant: false,
-                                position: 'after_char',
-                                order: 100,
-                              },
-                              keysText: '',
-                            })
-                          }
-                        >
-                          <Plus size={13} /> 添加条目
-                        </button>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            className="btn btn-primary"
+                            style={{ padding: '5px 10px', fontSize: 12 }}
+                            onClick={() =>
+                              setEditingEntry({
+                                bookId: book.id,
+                                entry: {
+                                  id: createId('wb_entry'),
+                                  title: '',
+                                  keys: [],
+                                  secondaryKeys: [],
+                                  selectiveLogic: 'and_any',
+                                  content: '',
+                                  enabled: true,
+                                  constant: false,
+                                  position: 'after_char',
+                                  depth: 4,
+                                  role: 'system',
+                                  order: 100,
+                                  probability: 100,
+                                  caseSensitive: false,
+                                  excludeRecursion: false,
+                                },
+                                keysText: '',
+                                secondaryKeysText: '',
+                              })
+                            }
+                          >
+                            <Plus size={13} /> 添加条目
+                          </button>
+                          <button
+                            className="btn"
+                            style={{ padding: '5px 10px', fontSize: 12 }}
+                            onClick={() => handleExportWorldBook(book)}
+                          >
+                            <Download size={13} /> 导出 JSON
+                          </button>
+                        </div>
                         <button
                           className="btn btn-danger"
                           style={{ padding: '5px 10px', fontSize: 12 }}
@@ -418,115 +567,228 @@ export default function PluginsView({
                             }
                           }}
                         >
-                          <Trash2 size={13} /> 删除整本
+                          <Trash2 size={13} /> 删除
                         </button>
                       </div>
 
-                      {book.entries.length === 0 ? (
+                      {/* 搜索与蓝/绿灯筛选 */}
+                      {book.entries.length > 0 && (
+                        <div style={{ marginBottom: 10 }}>
+                          <input
+                            className="input"
+                            style={{ padding: '7px 10px', fontSize: 12, marginBottom: 8 }}
+                            placeholder="搜索条目标题、关键词或正文..."
+                            value={wbSearch}
+                            onChange={(e) => setWbSearch(e.target.value)}
+                          />
+                          <div className="chip-row">
+                            {(
+                              [
+                                ['all', `全部 (${book.entries.length})`],
+                                ['constant', `🔵 常驻 (${constantCount})`],
+                                ['keyword', `🟢 关键词 (${keywordCount})`],
+                                ['disabled', `⚪ 禁用 (${book.entries.length - constantCount - keywordCount})`],
+                              ] as [WbFilter, string][]
+                            ).map(([f, label]) => (
+                              <button
+                                key={f}
+                                className={`chip ${wbFilter === f ? 'active' : ''}`}
+                                style={{ padding: '4px 8px', fontSize: 11 }}
+                                onClick={() => setWbFilter(f)}
+                              >
+                                {label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {filteredEntries.length === 0 ? (
                         <div style={{ fontSize: 12, color: '#867663', textAlign: 'center', padding: 12 }}>
-                          暂无条目，点击上方「添加条目」开始编写设定。
+                          {book.entries.length === 0
+                            ? '暂无条目，点击上方「添加条目」开始编写设定。'
+                            : '没有符合当前筛选/搜索条件的条目。'}
                         </div>
                       ) : (
                         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                          {book.entries.map((entry) => (
-                            <div
-                              key={entry.id}
-                              style={{
-                                padding: 10,
-                                borderRadius: 10,
-                                background: 'var(--bg-deep)',
-                                border: '1px solid var(--border-subtle)',
-                              }}
-                            >
+                          {filteredEntries.map((entry) => {
+                            const isDetailOpen = Boolean(expandedEntryIds[entry.id]);
+                            const light = !entry.enabled ? '⚪' : entry.constant ? '🔵' : '🟢';
+                            const entryTokens = estimateTokens(entry.content);
+                            return (
                               <div
+                                key={entry.id}
                                 style={{
-                                  display: 'flex',
-                                  justifyContent: 'space-between',
-                                  alignItems: 'center',
-                                  gap: 8,
+                                  padding: 10,
+                                  borderRadius: 10,
+                                  background: 'var(--bg-deep)',
+                                  border: `1px solid ${
+                                    entry.enabled ? 'var(--border-subtle)' : 'rgba(255,255,255,0.06)'
+                                  }`,
+                                  opacity: entry.enabled ? 1 : 0.65,
                                 }}
                               >
-                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                                  <input
-                                    type="checkbox"
-                                    checked={entry.enabled}
-                                    style={{ accentColor: '#d6b278' }}
-                                    onChange={(e) =>
-                                      onChangeWorldBooks(
-                                        worldBooks.map((b) =>
-                                          b.id !== book.id
-                                            ? b
-                                            : {
-                                                ...b,
-                                                entries: b.entries.map((it) =>
-                                                  it.id === entry.id
-                                                    ? { ...it, enabled: e.target.checked }
-                                                    : it
-                                                ),
-                                              }
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    gap: 6,
+                                  }}
+                                >
+                                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0, flex: 1 }}>
+                                    <input
+                                      type="checkbox"
+                                      checked={entry.enabled}
+                                      style={{ accentColor: '#d6b278', flexShrink: 0 }}
+                                      onChange={(e) =>
+                                        onChangeWorldBooks(
+                                          worldBooks.map((b) =>
+                                            b.id !== book.id
+                                              ? b
+                                              : {
+                                                  ...b,
+                                                  entries: b.entries.map((it) =>
+                                                    it.id === entry.id
+                                                      ? { ...it, enabled: e.target.checked }
+                                                      : it
+                                                  ),
+                                                }
+                                          )
                                         )
-                                      )
-                                    }
-                                  />
-                                  <strong style={{ fontSize: 13, color: '#efe5d5' }}>
-                                    {entry.title}
-                                  </strong>
-                                  <span className="tag">
-                                    {entry.constant ? '常驻' : '关键词'}
-                                  </span>
+                                      }
+                                    />
+                                    <span title={entry.constant ? '常驻蓝灯' : '关键词绿灯'}>{light}</span>
+                                    <strong
+                                      style={{
+                                        fontSize: 13,
+                                        color: '#efe5d5',
+                                        whiteSpace: 'nowrap',
+                                        overflow: 'hidden',
+                                        textOverflow: 'ellipsis',
+                                        cursor: 'pointer',
+                                      }}
+                                      onClick={() =>
+                                        setExpandedEntryIds((prev) => ({
+                                          ...prev,
+                                          [entry.id]: !prev[entry.id],
+                                        }))
+                                      }
+                                    >
+                                      {entry.title}
+                                    </strong>
+                                  </div>
+                                  <div style={{ display: 'flex', gap: 2, flexShrink: 0 }}>
+                                    <button
+                                      className="mini-btn"
+                                      title="编辑完整详情"
+                                      onClick={() =>
+                                        setEditingEntry({
+                                          bookId: book.id,
+                                          entry: { ...entry },
+                                          keysText: entry.keys.join(', '),
+                                          secondaryKeysText: (entry.secondaryKeys || []).join(', '),
+                                        })
+                                      }
+                                    >
+                                      <Edit3 size={13} />
+                                    </button>
+                                    <button
+                                      className="mini-btn"
+                                      title="删除条目"
+                                      onClick={() =>
+                                        onChangeWorldBooks(
+                                          worldBooks.map((b) =>
+                                            b.id !== book.id
+                                              ? b
+                                              : {
+                                                  ...b,
+                                                  entries: b.entries.filter((it) => it.id !== entry.id),
+                                                }
+                                          )
+                                        )
+                                      }
+                                    >
+                                      <Trash2 size={13} />
+                                    </button>
+                                  </div>
                                 </div>
-                                <div style={{ display: 'flex', gap: 4 }}>
+
+                                {/* 详细元信息徽章行 */}
+                                <div
+                                  style={{
+                                    display: 'flex',
+                                    flexWrap: 'wrap',
+                                    gap: 5,
+                                    marginTop: 6,
+                                    fontSize: 11,
+                                  }}
+                                >
+                                  <span className="tag">{formatPositionBadge(entry)}</span>
+                                  <span className="tag">序 {entry.order}</span>
+                                  <span className="tag">~{entryTokens} tok</span>
+                                  {(entry.probability ?? 100) < 100 && (
+                                    <span className="tag">概率 {entry.probability}%</span>
+                                  )}
+                                  {entry.caseSensitive && <span className="tag">区分大小写</span>}
+                                </div>
+
+                                {/* 主关键词与次要关键词 */}
+                                {!entry.constant && entry.keys.length > 0 && (
+                                  <div style={{ fontSize: 11, color: '#d6b278', marginTop: 6, lineHeight: 1.45 }}>
+                                    主词：{entry.keys.join(' / ')}
+                                  </div>
+                                )}
+                                {!entry.constant && (entry.secondaryKeys?.length || 0) > 0 && (
+                                  <div style={{ fontSize: 11, color: '#9cc29f', marginTop: 3, lineHeight: 1.45 }}>
+                                    次词（{LOGIC_LABELS[entry.selectiveLogic || 'and_any']}）：
+                                    {entry.secondaryKeys!.join(' / ')}
+                                  </div>
+                                )}
+
+                                {/* 可点击展开/收起的完整正文 */}
+                                <div
+                                  style={{
+                                    fontSize: 12,
+                                    color: '#bba992',
+                                    marginTop: 6,
+                                    lineHeight: 1.55,
+                                    whiteSpace: isDetailOpen ? 'pre-wrap' : undefined,
+                                    display: isDetailOpen ? 'block' : '-webkit-box',
+                                    WebkitLineClamp: isDetailOpen ? undefined : 2,
+                                    WebkitBoxOrient: 'vertical',
+                                    overflow: 'hidden',
+                                    cursor: 'pointer',
+                                    padding: isDetailOpen ? '8px' : 0,
+                                    borderRadius: isDetailOpen ? 8 : 0,
+                                    background: isDetailOpen ? 'rgba(255,255,255,0.03)' : 'transparent',
+                                  }}
+                                  onClick={() =>
+                                    setExpandedEntryIds((prev) => ({
+                                      ...prev,
+                                      [entry.id]: !prev[entry.id],
+                                    }))
+                                  }
+                                >
+                                  {entry.content}
+                                </div>
+                                <div style={{ textAlign: 'right', marginTop: 4 }}>
                                   <button
                                     className="mini-btn"
+                                    style={{ fontSize: 11, padding: '2px 6px' }}
                                     onClick={() =>
-                                      setEditingEntry({
-                                        bookId: book.id,
-                                        entry: { ...entry },
-                                        keysText: entry.keys.join(', '),
-                                      })
+                                      setExpandedEntryIds((prev) => ({
+                                        ...prev,
+                                        [entry.id]: !prev[entry.id],
+                                      }))
                                     }
                                   >
-                                    <Edit3 size={13} />
-                                  </button>
-                                  <button
-                                    className="mini-btn"
-                                    onClick={() =>
-                                      onChangeWorldBooks(
-                                        worldBooks.map((b) =>
-                                          b.id !== book.id
-                                            ? b
-                                            : {
-                                                ...b,
-                                                entries: b.entries.filter((it) => it.id !== entry.id),
-                                              }
-                                        )
-                                      )
-                                    }
-                                  >
-                                    <Trash2 size={13} />
+                                    {isDetailOpen ? '收起正文' : '展开完整正文'}
                                   </button>
                                 </div>
                               </div>
-                              {!entry.constant && entry.keys.length > 0 && (
-                                <div style={{ fontSize: 11, color: '#d6b278', marginTop: 4 }}>
-                                  触发词：{entry.keys.join(' / ')}
-                                </div>
-                              )}
-                              <div
-                                style={{
-                                  fontSize: 12,
-                                  color: '#bba992',
-                                  marginTop: 4,
-                                  display: '-webkit-box',
-                                  WebkitLineClamp: 2,
-                                  WebkitBoxOrient: 'vertical',
-                                  overflow: 'hidden',
-                                }}
-                              >
-                                {entry.content}
-                              </div>
-                            </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>
@@ -835,19 +1097,19 @@ export default function PluginsView({
         )}
       </div>
 
-      {/* ===== 故事书条目编辑弹窗 ===== */}
+      {/* ===== 故事书条目完整编辑弹窗 ===== */}
       {editingEntry && (
         <div className="modal-backdrop" onClick={() => setEditingEntry(null)}>
           <div className="modal-sheet" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <h3>编辑故事书条目</h3>
+              <h3>编辑世界书条目</h3>
               <button className="mini-btn" onClick={() => setEditingEntry(null)}>
                 关闭
               </button>
             </div>
             <div className="modal-body">
               <div className="field">
-                <label>条目标题</label>
+                <label>条目标题 / 备注</label>
                 <input
                   className="input"
                   value={editingEntry.entry.title}
@@ -860,34 +1122,90 @@ export default function PluginsView({
                   placeholder="例如：琥珀灯酒馆规矩"
                 />
               </div>
-              <div
-                className="field"
-                style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}
-              >
-                <span style={{ fontSize: 13, color: '#bba992' }}>常驻注入（无需关键词即生效）</span>
-                <input
-                  type="checkbox"
-                  checked={editingEntry.entry.constant}
-                  style={{ width: 18, height: 18, accentColor: '#d6b278' }}
-                  onChange={(e) =>
-                    setEditingEntry({
-                      ...editingEntry,
-                      entry: { ...editingEntry.entry, constant: e.target.checked },
-                    })
-                  }
-                />
-              </div>
-              {!editingEntry.entry.constant && (
-                <div className="field">
-                  <label>触发关键词（多个用逗号分隔）</label>
-                  <input
-                    className="input"
-                    value={editingEntry.keysText}
-                    onChange={(e) => setEditingEntry({ ...editingEntry, keysText: e.target.value })}
-                    placeholder="例如：雾港, 琥珀灯, 码头"
-                  />
+
+              <div className="field">
+                <label>触发模式</label>
+                <div className="chip-row">
+                  <button
+                    className={`chip ${editingEntry.entry.constant ? 'active' : ''}`}
+                    onClick={() =>
+                      setEditingEntry({
+                        ...editingEntry,
+                        entry: { ...editingEntry.entry, constant: true },
+                      })
+                    }
+                  >
+                    🔵 常驻蓝灯（必定注入）
+                  </button>
+                  <button
+                    className={`chip ${!editingEntry.entry.constant ? 'active' : ''}`}
+                    onClick={() =>
+                      setEditingEntry({
+                        ...editingEntry,
+                        entry: { ...editingEntry.entry, constant: false },
+                      })
+                    }
+                  >
+                    🟢 关键词绿灯（命中注入）
+                  </button>
                 </div>
+              </div>
+
+              {!editingEntry.entry.constant && (
+                <>
+                  <div className="field">
+                    <label>主触发关键词（多个用逗号分隔）</label>
+                    <input
+                      className="input"
+                      value={editingEntry.keysText}
+                      onChange={(e) => setEditingEntry({ ...editingEntry, keysText: e.target.value })}
+                      placeholder="例如：雾港, 琥珀灯, 码头"
+                    />
+                  </div>
+                  <div className="field">
+                    <label>次要关键词（可选，与主词联合判断）</label>
+                    <input
+                      className="input"
+                      value={editingEntry.secondaryKeysText}
+                      onChange={(e) =>
+                        setEditingEntry({ ...editingEntry, secondaryKeysText: e.target.value })
+                      }
+                      placeholder="留空则只判断主关键词"
+                    />
+                  </div>
+                  {editingEntry.secondaryKeysText.trim() && (
+                    <div className="field">
+                      <label>次要关键词逻辑</label>
+                      <div className="chip-row">
+                        {(
+                          [
+                            ['and_any', 'AND 任一'],
+                            ['and_all', 'AND 全部'],
+                            ['not_any', 'NOT 任一'],
+                            ['not_all', 'NOT 全部'],
+                          ] as [WorldBookSelectiveLogic, string][]
+                        ).map(([val, label]) => (
+                          <button
+                            key={val}
+                            className={`chip ${
+                              (editingEntry.entry.selectiveLogic || 'and_any') === val ? 'active' : ''
+                            }`}
+                            onClick={() =>
+                              setEditingEntry({
+                                ...editingEntry,
+                                entry: { ...editingEntry.entry, selectiveLogic: val },
+                              })
+                            }
+                          >
+                            {label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
               )}
+
               <div className="field">
                 <label>插入位置</label>
                 <div className="chip-row">
@@ -913,13 +1231,136 @@ export default function PluginsView({
                   >
                     角色设定之后
                   </button>
+                  <button
+                    className={`chip ${editingEntry.entry.position === 'at_depth' ? 'active' : ''}`}
+                    onClick={() =>
+                      setEditingEntry({
+                        ...editingEntry,
+                        entry: { ...editingEntry.entry, position: 'at_depth', depth: editingEntry.entry.depth ?? 4 },
+                      })
+                    }
+                  >
+                    按深度 @D 插入
+                  </button>
                 </div>
               </div>
+
+              {editingEntry.entry.position === 'at_depth' && (
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>插入深度 @D（倒数第几条）</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={50}
+                      className="input"
+                      value={editingEntry.entry.depth ?? 4}
+                      onChange={(e) =>
+                        setEditingEntry({
+                          ...editingEntry,
+                          entry: { ...editingEntry.entry, depth: Math.max(0, Number(e.target.value) || 0) },
+                        })
+                      }
+                    />
+                  </div>
+                  <div className="field" style={{ marginBottom: 0 }}>
+                    <label>消息角色</label>
+                    <div className="chip-row" style={{ marginTop: 4 }}>
+                      {(['system', 'user', 'assistant'] as const).map((r) => (
+                        <button
+                          key={r}
+                          className={`chip ${(editingEntry.entry.role || 'system') === r ? 'active' : ''}`}
+                          style={{ padding: '4px 7px', fontSize: 11 }}
+                          onClick={() =>
+                            setEditingEntry({
+                              ...editingEntry,
+                              entry: { ...editingEntry.entry, role: r },
+                            })
+                          }
+                        >
+                          {r === 'system' ? 'sys' : r === 'user' ? 'usr' : 'ast'}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 14 }}>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>插入顺序（Order）</label>
+                  <input
+                    type="number"
+                    className="input"
+                    value={editingEntry.entry.order}
+                    onChange={(e) =>
+                      setEditingEntry({
+                        ...editingEntry,
+                        entry: { ...editingEntry.entry, order: Number(e.target.value) || 100 },
+                      })
+                    }
+                  />
+                </div>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>触发概率（0-100%）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={100}
+                    className="input"
+                    value={editingEntry.entry.probability ?? 100}
+                    onChange={(e) =>
+                      setEditingEntry({
+                        ...editingEntry,
+                        entry: {
+                          ...editingEntry.entry,
+                          probability: Math.max(0, Math.min(100, Number(e.target.value) || 0)),
+                        },
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', gap: 16, marginBottom: 14, fontSize: 12, color: '#bba992' }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editingEntry.entry.caseSensitive)}
+                    style={{ accentColor: '#d6b278' }}
+                    onChange={(e) =>
+                      setEditingEntry({
+                        ...editingEntry,
+                        entry: { ...editingEntry.entry, caseSensitive: e.target.checked },
+                      })
+                    }
+                  />
+                  <span>区分大小写</span>
+                </label>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editingEntry.entry.excludeRecursion)}
+                    style={{ accentColor: '#d6b278' }}
+                    onChange={(e) =>
+                      setEditingEntry({
+                        ...editingEntry,
+                        entry: { ...editingEntry.entry, excludeRecursion: e.target.checked },
+                      })
+                    }
+                  />
+                  <span>排除递归扫描</span>
+                </label>
+              </div>
+
               <div className="field">
-                <label>设定内容（支持 {'{{char}}'} / {'{{user}}'}）</label>
+                <label>
+                  <span>设定内容（支持 {'{{char}}'} / {'{{user}}'}）</span>
+                  <span style={{ color: '#d6b278' }}>~{estimateTokens(editingEntry.entry.content)} tok</span>
+                </label>
                 <textarea
                   className="textarea"
-                  style={{ minHeight: 130 }}
+                  style={{ minHeight: 150 }}
                   value={editingEntry.entry.content}
                   onChange={(e) =>
                     setEditingEntry({

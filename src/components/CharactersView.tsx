@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
-import { Edit3, MessageSquare, Plus, Trash2, Upload } from 'lucide-react';
+import { Download, Edit3, MessageSquare, Plus, Trash2, Upload } from 'lucide-react';
 import type { CharacterCard, WorldBook } from '../types';
-import { parseCharacterFile } from '../utils/cardParser';
+import { exportCharacterToJson, parseCharacterFile } from '../utils/cardParser';
 import { createId } from '../utils/storage';
 
 interface CharactersViewProps {
@@ -55,6 +55,18 @@ export default function CharactersView({
         text: err instanceof Error ? err.message : '导入角色卡失败',
       });
     }
+  };
+
+  const handleExportChar = (char: CharacterCard) => {
+    const json = exportCharacterToJson(char);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${char.name.replace(/[\\/:*?"<>|]/g, '_')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotice({ type: 'ok', text: `已导出角色卡「${char.name}」为标准酒馆 V2 JSON` });
   };
 
   return (
@@ -114,7 +126,19 @@ export default function CharactersView({
 
         {characters.map((char) => {
           const isActive = char.id === activeCharacterId;
-          return (
+          const handleExportChar = (char: CharacterCard) => {
+    const json = exportCharacterToJson(char);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${char.name.replace(/[\\/:*?"<>|]/g, '_')}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setNotice({ type: 'ok', text: `已导出角色卡「${char.name}」为标准酒馆 V2 JSON` });
+  };
+
+  return (
             <div key={char.id} className={`card ${isActive ? 'card-active' : ''}`}>
               <div style={{ display: 'flex', gap: 12, alignItems: 'flex-start' }}>
                 <div className="avatar avatar-lg">
@@ -155,6 +179,9 @@ export default function CharactersView({
                         {t}
                       </span>
                     ))}
+                    {(char.alternate_greetings?.length || 0) > 0 && (
+                      <span className="tag">{(char.alternate_greetings?.length || 0) + 1} 个开场白</span>
+                    )}
                     {char.embeddedBookId && <span className="tag">含附属故事书</span>}
                   </div>
                   <div style={{ display: 'flex', gap: 8 }}>
@@ -168,9 +195,18 @@ export default function CharactersView({
                     <button
                       className="btn"
                       style={{ padding: '6px 10px' }}
+                      title="编辑完整角色卡"
                       onClick={() => setEditing({ ...char })}
                     >
                       <Edit3 size={14} />
+                    </button>
+                    <button
+                      className="btn"
+                      style={{ padding: '6px 10px' }}
+                      title="导出标准 JSON"
+                      onClick={() => handleExportChar(char)}
+                    >
+                      <Download size={14} />
                     </button>
                     {characters.length > 1 && (
                       <button
@@ -247,6 +283,84 @@ export default function CharactersView({
                   value={editing.first_mes}
                   placeholder="角色说的第一句话（动作可用 *斜体*）"
                   onChange={(e) => setEditing({ ...editing, first_mes: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>
+                  <span>备选开场白（多开场白 · {(editing.alternate_greetings || []).length} 条）</span>
+                  <button
+                    className="mini-btn"
+                    onClick={() =>
+                      setEditing({
+                        ...editing,
+                        alternate_greetings: [...(editing.alternate_greetings || []), ''],
+                      })
+                    }
+                  >
+                    <Plus size={12} /> 添加开场白
+                  </button>
+                </label>
+                {(editing.alternate_greetings || []).map((g, idx) => (
+                  <div key={idx} style={{ marginBottom: 8 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 11, color: '#867663' }}>
+                      <span>备选开场白 #{idx + 2}</span>
+                      <button
+                        className="mini-btn"
+                        onClick={() =>
+                          setEditing({
+                            ...editing,
+                            alternate_greetings: (editing.alternate_greetings || []).filter(
+                              (_, i) => i !== idx
+                            ),
+                          })
+                        }
+                      >
+                        删除
+                      </button>
+                    </div>
+                    <textarea
+                      className="textarea"
+                      style={{ minHeight: 68 }}
+                      value={g}
+                      onChange={(e) =>
+                        setEditing({
+                          ...editing,
+                          alternate_greetings: (editing.alternate_greetings || []).map((it, i) =>
+                            i === idx ? e.target.value : it
+                          ),
+                        })
+                      }
+                    />
+                  </div>
+                ))}
+              </div>
+              <div className="field">
+                <label>示例对话（Message Examples）</label>
+                <textarea
+                  className="textarea"
+                  style={{ minHeight: 72 }}
+                  value={editing.mes_example}
+                  placeholder="<START>\n{{user}}: ...\n{{char}}: ..."
+                  onChange={(e) => setEditing({ ...editing, mes_example: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>角色专属系统提示词（System Prompt）</label>
+                <textarea
+                  className="textarea"
+                  style={{ minHeight: 64 }}
+                  value={editing.system_prompt}
+                  placeholder="仅对该角色生效的额外指令"
+                  onChange={(e) => setEditing({ ...editing, system_prompt: e.target.value })}
+                />
+              </div>
+              <div className="field">
+                <label>作者注释（Creator Notes，不发送给模型）</label>
+                <textarea
+                  className="textarea"
+                  style={{ minHeight: 56 }}
+                  value={editing.creator_notes}
+                  onChange={(e) => setEditing({ ...editing, creator_notes: e.target.value })}
                 />
               </div>
             </div>
