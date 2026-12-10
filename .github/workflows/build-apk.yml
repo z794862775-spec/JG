@@ -8,6 +8,8 @@ on:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
 
@@ -39,3 +41,14 @@ jobs:
         with:
           name: mobile-tavern-debug-apk
           path: android/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Publish APK to latest GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk mobile-tavern-latest.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest mobile-tavern-latest.apk --clobber
+          else
+            gh release create latest mobile-tavern-latest.apk --title "暗夜酒馆 最新安卓 APK" --notes "每次推送自动更新最新 Debug APK"
+          fi
